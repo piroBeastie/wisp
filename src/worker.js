@@ -163,20 +163,25 @@ export class Hub extends DurableObject {
   isFriend(a, b) {
     return this.sql.exec("SELECT 1 FROM friends WHERE a = ? AND b = ?", a, b).toArray().length > 0;
   }
-  since(uid, after) {
+  // quiet = Ultra saver: messages come without their blurry photo previews.
+  since(uid, after, quiet) {
     const rows = this.sql
       .exec("SELECT * FROM msgs WHERE id > ? AND (frm = ? OR too = ?) ORDER BY id LIMIT ?", after, uid, uid, PAGE + 1)
       .toArray();
-    const out = { ms: rows.slice(0, PAGE).map(toMsg) };
+    const out = { ms: rows.slice(0, PAGE).map((r) => toMsg(r, quiet)) };
     if (rows.length > PAGE) out.more = true;
     return out;
   }
-  sendTo(ids, data) {
+  // Ultra saver phones get `quietData` instead (null = nothing at all, e.g. online/offline updates).
+  sendTo(ids, data, quietData) {
     const s = JSON.stringify(data);
+    const q = quietData === undefined ? s : quietData && JSON.stringify(quietData);
     for (const id of new Set(ids))
       for (const ws of this.ctx.getWebSockets(String(id))) {
+        const out = ws.deserializeAttachment()?.q ? q : s;
+        if (!out) continue;
         try {
-          ws.send(s);
+          ws.send(out);
         } catch {}
       }
   }
@@ -401,12 +406,13 @@ export class Hub extends DurableObject {
       return new Response(null, { status: 101, webSocket: client, headers });
     }
     const wasOnline = this.online(user.id);
+    const quiet = url.searchParams.get("q") === "1"; // Ultra saver
     this.ctx.acceptWebSocket(server, [String(user.id)]);
-    server.serializeAttachment({ u: user.id });
+    server.serializeAttachment({ u: user.id, q: quiet ? 1 : 0 });
     server.send(
-      JSON.stringify({ a: "h", me: user.id, fs: this.friends(user.id), ...this.reqs(user.id), ...this.since(user.id, +url.searchParams.get("a") || 0) }),
+      JSON.stringify({ a: "h", me: user.id, fs: this.friends(user.id), ...this.reqs(user.id), ...this.since(user.id, +url.searchParams.get("a") || 0, quiet) }),
     );
-    if (!wasOnline) this.sendTo(this.friendIds(user.id), { a: "o", i: user.id, on: 1 });
+    if (!wasOnline) this.sendTo(this.friendIds(user.id), { a: "o", i: user.id, on: 1 }, null);
     return new Response(null, { status: 101, webSocket: client, headers });
   }
 
@@ -418,12 +424,18 @@ export class Hub extends DurableObject {
     } catch {
       return;
     }
-    const { u } = ws.deserializeAttachment();
+    const att = ws.deserializeAttachment(), { u } = att;
+    // Ultra saver switched on/off: no reconnect needed. Switching off sends fresh online status once.
+    if (d.a === "z") {
+      ws.serializeAttachment({ ...att, q: d.q ? 1 : 0 });
+      if (!d.q) ws.send(JSON.stringify({ a: "f", fs: this.friends(u) }));
+      return;
+    }
     // Over the limit: tell the app to wait and resend (it keeps the message queued).
     const slow = d.a === "s" ? this.allow("s" + u, LIMITS.msg) : d.a === "y" ? this.allow("y" + u, LIMITS.sync) : 0;
     if (slow) return ws.send(JSON.stringify({ a: "r", c: d.c, w: slow }));
     if (d.a === "s") await this.send(u, d, ws);
-    else if (d.a === "y") ws.send(JSON.stringify({ a: "b", ...this.since(u, +d.i || 0) }));
+    else if (d.a === "y") ws.send(JSON.stringify({ a: "b", ...this.since(u, +d.i || 0, att.q) }));
   }
 
   webSocketClose(ws, code) {
@@ -440,7 +452,7 @@ export class Hub extends DurableObject {
     if (!u || this.online(u)) return;
     const t = Date.now();
     this.sql.exec("UPDATE users SET seen = ? WHERE id = ?", t, u);
-    this.sendTo(this.friendIds(u), { a: "o", i: u, on: 0, t });
+    this.sendTo(this.friendIds(u), { a: "o", i: u, on: 0, t }, null);
   }
 
   async send(u, d, ws) {
@@ -473,8 +485,9 @@ export class Hub extends DurableObject {
       ).rowsWritten > 0;
     const msg = toMsg(this.sql.exec("SELECT * FROM msgs WHERE frm = ? AND c = ?", u, c).one());
 
-    if (!fresh) return ws.send(JSON.stringify({ a: "m", m: msg })); // resend: ack again
-    this.sendTo([u, to], { a: "m", m: msg });
+    const bare = msg.h ? { ...msg, h: undefined } : msg; // without the photo preview, for Ultra saver
+    if (!fresh) return ws.send(JSON.stringify({ a: "m", m: ws.deserializeAttachment()?.q ? bare : msg })); // resend: ack again
+    this.sendTo([u, to], { a: "m", m: msg }, { a: "m", m: bare });
     if (!this.online(to)) await this.notify(to, u, msg);
   }
 
@@ -494,11 +507,11 @@ export class Hub extends DurableObject {
   }
 }
 
-function toMsg(r) {
+function toMsg(r, quiet) {
   const m = { i: r.id, f: r.frm, o: r.too, c: r.c, t: r.ts, k: r.k };
   if (r.b != null) m.b = r.b;
   if (r.m != null) m.m = r.m;
-  if (r.h != null) m.h = r.h;
+  if (r.h != null && !quiet) m.h = r.h;
   if (r.x != null) m.x = JSON.parse(r.x);
   return m;
 }

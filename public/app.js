@@ -2,7 +2,7 @@
 // Everything is stored on the phone (IndexedDB). The server only sends what the phone doesn't have yet.
 
 // ---------- settings ----------
-const DEF = { photo: "saver", video: "saver", autoPhoto: true, autoVideo: false };
+const DEF = { photo: "saver", video: "saver", autoPhoto: true, autoVideo: false, ultra: false }; // ultra: no online status, no photo previews
 const PHOTO = { saver: [1024, 0.55], better: [1600, 0.72] }; // [longest side px, quality] → measured ~25–60 KB / ~55–190 KB
 const VIDEO = {
   saver: { side: 640, vbr: 350_000, abr: 32_000, fps: 24 }, // measured 1.5–2.9 MB per minute
@@ -167,7 +167,7 @@ const preview = (m) => (m.k === "t" ? m.b.slice(0, 80) : m.k === "i" ? "📷 Pho
 const order = (a, b) => (a.i ?? 1e15) - (b.i ?? 1e15) || a.t - b.t;
 function avatar(id, sm) {
   const f = S.friends[id] || { n: "?" };
-  return h("span", { class: `av${sm ? " sm" : ""}${f.on ? " on" : ""}`, "data-av": id }, f.n[0].toUpperCase(), h("i", { "aria-hidden": "true" }));
+  return h("span", { class: `av${sm ? " sm" : ""}${f.on && !S.set.ultra ? " on" : ""}`, "data-av": id }, f.n[0].toUpperCase(), h("i", { "aria-hidden": "true" }));
 }
 
 function toast(msg) {
@@ -387,7 +387,7 @@ function connect() {
   clearTimeout(retryT);
   const proto = location.protocol === "https:" ? "wss" : "ws";
   // The login token goes in the protocol header, not the address (addresses end up in server logs).
-  const ws = new WebSocket(`${proto}://${location.host}/ws?a=${S.lastId}`, ["wisp", S.token]);
+  const ws = new WebSocket(`${proto}://${location.host}/ws?a=${S.lastId}${S.set.ultra ? "&q=1" : ""}`, ["wisp", S.token]);
   S.ws = ws;
   S.sent = new Set();
   openT = setTimeout(() => S.ws === ws && ws.readyState !== 1 && ws.close(), 20_000); // never wait forever
@@ -504,14 +504,14 @@ function setPresence(id, on, t) {
   f.on = on ? 1 : 0;
   if (t) f.seen = t;
   LS.set("friends", S.friends);
-  for (const el of document.querySelectorAll(`[data-av="${id}"]`)) el.classList.toggle("on", !!on);
+  for (const el of document.querySelectorAll(`[data-av="${id}"]`)) el.classList.toggle("on", !!on && !S.set.ultra);
   if (S.peer === id) presenceText($("#pst"), f);
   onlineCount();
 }
 function onlineCount() {
   const el = $("#onl");
   if (!el) return;
-  const n = Object.values(S.friends).filter((f) => f.on).length;
+  const n = S.set.ultra ? 0 : Object.values(S.friends).filter((f) => f.on).length;
   el.textContent = n ? `● ${n} online` : "";
 }
 // "Seen 2 min ago" ages on screen without any network use.
@@ -520,7 +520,7 @@ setInterval(() => {
 }, 30_000);
 function presenceText(el, f) {
   if (!el) return;
-  el.textContent = f.on ? "Online" : f.seen ? `Seen ${ago(f.seen)}` : "";
+  el.textContent = S.set.ultra ? "" : f.on ? "Online" : f.seen ? `Seen ${ago(f.seen)}` : "";
   el.className = f.on ? "pst mono on" : "pst mono"; // styled by class: the id is removed while the screen slides away
 }
 
@@ -786,7 +786,7 @@ function listBody(stagger) {
   const fr = Object.entries(S.friends)
     .map(([id, f]) => ({ id: +id, ...f }))
     .sort((a, b) => (S.last[b.id]?.t || 0) - (S.last[a.id]?.t || 0) || a.n.localeCompare(b.n));
-  const online = fr.filter((f) => f.on).length;
+  const online = S.set.ultra ? 0 : fr.filter((f) => f.on).length;
   const out = [
     h("div", { class: "head" },
       h("h1", { class: stagger ? "rise" : "" }, "Chats", fr.length ? h("sup", {}, String(fr.length).padStart(2, "0")) : ""),
@@ -801,7 +801,7 @@ function listBody(stagger) {
   }
   // Friend requests to me: accept or decline right here.
   if (S.rq.length) {
-    out.push(h("div", { class: "sec mono" }, "Requests"));
+    out.push(h("div", { class: "lsec mono" }, "Requests"));
     const box = h("div", { class: "list" });
     for (const [id, n] of S.rq) {
       const row = h("div", { class: `row req${stagger ? " rise" : ""}` });
@@ -839,7 +839,7 @@ function listBody(stagger) {
   out.push(list);
   // Requests I sent, until they answer.
   if (S.rs.length) {
-    out.push(h("div", { class: "sec mono" }, "Sent"));
+    out.push(h("div", { class: "lsec mono" }, "Sent"));
     const box = h("div", { class: "list" });
     for (const [id, n] of S.rs) {
       const btn = h("button", { class: "cancel" }, "Cancel");
@@ -1277,6 +1277,7 @@ function fit(w, hh, side) {
 }
 // ~500-byte blurry preview that travels inside the message itself.
 function thumbOf(src, w, hh) {
+  if (S.set.ultra) return null; // Ultra saver: photos travel without the blurry preview
   const tw = w >= hh ? 24 : Math.max(1, Math.round((24 * w) / hh));
   const th = w >= hh ? Math.max(1, Math.round((24 * hh) / w)) : 24;
   const c = canvas(tw, th);
@@ -1799,10 +1800,17 @@ function showSettings() {
     return h("label", { class: "cell" }, h("span", {}, label), i);
   };
   const notif = h("div", { class: "sheet-b" });
+  const ultra = tog("ultra", "Ultra saver");
+  ultra.querySelector("input").addEventListener("change", (e) => {
+    wsSend({ a: "z", q: e.target.checked ? 1 : 0 }); // the server stops (or restarts) sending online status and previews
+    refreshList();
+  });
   sheet("Settings", h("div", { class: "sheet-b" },
     h("div", { class: "stats" },
       h("div", { class: "stat hl" }, h("span", { class: "mono" }, "Today"), h("b", {}, fmtBytes(u.today))),
       h("div", { class: "stat" }, h("span", { class: "mono" }, "This month"), h("b", {}, fmtBytes(u.month)))),
+    h("div", { class: "cells" }, ultra),
+    h("p", { class: "muted small", style: "margin-top:-6px" }, "Turns off online status, last seen and blurry photo previews. Saves a few KB a day."),
     h("div", { class: "sec mono" }, "Photo quality"),
     seg("photo", [["saver", "Saver · ~40 KB"], ["better", "Better · ~120 KB"]]),
     h("div", { class: "sec mono" }, "Video quality"),
