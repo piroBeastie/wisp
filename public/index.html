@@ -33,6 +33,8 @@ button{font:inherit;color:inherit;background:none;border:0;cursor:pointer;paddin
 /* Autofill: keep the dark look instead of the browser's light-blue box */
 input:-webkit-autofill,input:-webkit-autofill:hover,input:-webkit-autofill:focus{-webkit-text-fill-color:var(--ink);caret-color:var(--signal);-webkit-box-shadow:0 0 0 1000px var(--bg) inset;transition:background-color 99999s}
 input,textarea{font:inherit;color:inherit;letter-spacing:inherit}
+*{scrollbar-width:none}*::-webkit-scrollbar{display:none} /* no scrollbars anywhere (phone-style) */
+.msg.older{animation:fadein .3s ease-out}
 ::selection{background:var(--signal);color:var(--on-signal)}
 #app{height:100vh;height:var(--vh,100dvh);max-width:680px;margin:0 auto;position:relative;overflow:hidden;overflow:clip}
 /* clip, not hidden: a hidden box can still be scrolled by the browser. On Android, the keyboard opening

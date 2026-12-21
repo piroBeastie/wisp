@@ -1005,7 +1005,7 @@ async function openChat(pid, push = true, anim = "push", kb = false) {
   };
   list.addEventListener("scroll", () => {
     const t = list.scrollTop;
-    if (t < lastTop && t < 80) more(); // only when you scroll up, never when the chat scrolls itself down
+    if (t < lastTop && t < 500) more(); // only when you scroll up (never when the chat scrolls itself down), a little before the top
     lastTop = t;
   }, { passive: true });
   list.addEventListener("touchstart", (e) => (ty = list.scrollTop <= 0 ? e.touches[0].clientY : null), { passive: true });
@@ -1073,21 +1073,42 @@ function chatEmpty() {
     h("p", { class: "mono" }, "Text ≈ 0.3 KB · Photo ≈ 40 KB"));
 }
 
-// all = the whole chat, when only the new part is shown (Snapchat-style). No buttons: older messages
-// appear when you slide up past the top (list._more, used by openChat).
+// Shows the newest part of a chat: from the first new message when `all` is given (Snapchat-style),
+// otherwise the last n. Older messages come in a few at a time as you slide up (list._more, see openChat):
+// no buttons, and the screen never jumps.
+const BATCH = 12;
 function renderAll(list, ms, n, all) {
-  const fromEnd = list.scrollHeight - list.scrollTop;
+  const src = all || ms;
   list.replaceChildren();
-  const hidden = all && all.length > ms.length;
-  list._more = ms.length > n ? () => renderAll(list, ms, n + SHOW, all) : hidden ? () => renderAll(list, all, SHOW) : null;
-  if (!ms.length) return hidden ? undefined : list.append(chatEmpty());
+  let start = all ? (ms.length ? src.indexOf(ms[0]) : src.length) : Math.max(0, src.length - n);
+  list._more = null;
+  if (!src.length) return list.append(chatEmpty());
   let day = "";
-  for (const m of ms.slice(-n)) {
+  for (const m of src.slice(start)) {
     if (dayKey(m.t) !== day) list.append(dayEl(m.t)), (day = dayKey(m.t));
     list.append(bubble(m));
   }
   regroup(list);
-  list.scrollTop = list.scrollHeight - fromEnd; // loading older messages keeps your place
+  list.scrollTop = list.scrollHeight;
+  const older = () => {
+    const from = Math.max(0, start - BATCH), fromEnd = list.scrollHeight - list.scrollTop;
+    const frag = document.createDocumentFragment();
+    let d = "";
+    for (const m of src.slice(from, start)) {
+      if (dayKey(m.t) !== d) frag.append(dayEl(m.t)), (d = dayKey(m.t));
+      frag.append(bubble(m));
+      frag.lastChild.classList.add("older");
+    }
+    const first = list.firstElementChild; // same day continues: one label for it, at the top
+    if (first?.classList.contains("day") && first.dataset.day === d) first.remove();
+    list.prepend(frag);
+    regroup(list);
+    // The browser normally keeps your place by itself (and a fling keeps going); if not, put it back.
+    if (Math.abs(list.scrollHeight - list.scrollTop - fromEnd) > 2) list.scrollTop = list.scrollHeight - fromEnd;
+    start = from;
+    list._more = start > 0 ? older : null;
+  };
+  list._more = start > 0 ? older : null;
 }
 
 const dayEl = (t) => h("div", { class: "day mono", "data-day": dayKey(t) }, h("span", {}, dayLabel(t)));
