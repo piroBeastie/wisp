@@ -3,13 +3,15 @@
 A tiny one-on-one chat app for iPhone and Android that uses as little mobile data as possible.
 Text, photos and videos. Notifications on Android. Runs free on Cloudflare.
 
+**Live app:** https://wisp.wispchat.workers.dev (open it on your phone, then "Add to Home Screen")
+
 ## How much data it uses
 
 Measured on the live server and with real photos (December 2026), including encryption and network headers:
 
 | What | Data |
 |---|---|
-| First visit / install (once; updates are similar) | ~45 KB |
+| First visit / install (once; updates are similar) | ~26 KB |
 | Opening the app (secure connection) | ~2.4 KB (~5.7 KB the very first time) |
 | A text message | ~0.3 KB sent, ~0.2 KB received (messages are compressed) |
 | Staying connected for 2 hours (keep-alive) | ~40 KB |
@@ -37,6 +39,30 @@ Tested through a simulated link of 50 kbps down / 25 kbps up with 0.8 s round tr
   signal). After a dropout — or after closing the app — sending continues where it stopped. A dropout
   costs at most a few seconds' worth of data, not the whole file. Downloads continue the same way.
 - Tap "Sending…" on a photo or video to stop it.
+
+## Security
+
+- **Passwords**: never stored, only a salted PBKDF2-SHA256 hash (100,000 rounds), checked in constant time.
+- **Logins**: random 192-bit tokens, sent in a header (never in a web address, so they don't end up in logs).
+- **Privacy**: you can only message friends, and a photo or video can only be downloaded by its sender and the person it was sent to.
+- **Files**: only real photo/video types are accepted (no SVG or HTML), and they're served so they can never run as a page.
+- **Notifications** only go to real browser push services (Google, Mozilla, Apple, Microsoft).
+- **Browser protections**: a strict Content Security Policy (only the app's own scripts can run), no embedding in other sites, camera and microphone for this app only.
+
+### Rate limits
+
+| What | Limit |
+|---|---|
+| Log in / sign up attempts (per network, at Cloudflare's edge) | 10 per minute |
+| Any other request (per network, at the edge) | 300 per minute |
+| Wrong passwords for one username | 8 per 15 min, then locked for the rest of the 15 min |
+| Wrong passwords from one network | 30 per hour |
+| New accounts from one network | 5 per day |
+| Friend lookups | 30 per hour |
+| Messages | 60 per minute (extra ones wait and send automatically) |
+| Uploads | 500 MB per day, 8 unfinished at once, 40 MB per file |
+
+Limits are in `src/worker.js` (`LIMITS`) and `wrangler.jsonc` (`ratelimits`).
 
 ## Set up (one time, on a computer)
 
