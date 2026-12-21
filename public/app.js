@@ -1845,6 +1845,8 @@ function showSettings() {
     return h("label", { class: "cell" }, h("span", {}, label), i);
   };
   const notif = h("div", { class: "sheet-b" });
+  const ver = h("span", { class: "v mono" }, "…");
+  caches.keys().then((k) => (ver.textContent = (k.find((x) => x.startsWith("wisp-")) || "?").replace("wisp-", "")));
   const ultra = tog("ultra", "Ultra saver");
   ultra.querySelector("input").addEventListener("change", (e) => {
     wsSend({ a: "z", q: e.target.checked ? 1 : 0 }); // the server stops (or restarts) sending online status and previews
@@ -1868,7 +1870,9 @@ function showSettings() {
     h("div", { class: "cells" }, tog("autoPhoto", "Photos"), tog("autoVideo", "Videos")),
     notif,
     h("div", { class: "sec mono" }, "Account"),
-    h("div", { class: "cells" }, h("div", { class: "cell" }, h("span", {}, "Username"), h("span", { class: "v" }, "@" + S.me.name))),
+    h("div", { class: "cells" },
+      h("div", { class: "cell" }, h("span", {}, "Username"), h("span", { class: "v" }, "@" + S.me.name)),
+      h("div", { class: "cell" }, h("span", {}, "App version"), ver)),
     h("button", { class: "btn danger", onclick: () => confirm("Log out? Chats on this phone will be removed.") && logout() }, "Log out")));
   if ("PushManager" in window && "serviceWorker" in navigator && window.Notification && !/iPhone|iPad|iPod/.test(navigator.userAgent)) {
     const sw = h("input", { type: "checkbox", class: "sw", "aria-label": "Notifications" });
@@ -2059,9 +2063,9 @@ addEventListener("popstate", (e) => {
   e.state?.c != null ? openChat(e.state.c, false, own ? "push" : "") : showList(own ? "pop" : "");
 });
 
-// Ultra saver checks for app updates at most once a day (normally on every open).
+// Always check for app updates on open (a once-a-day check could leave a phone on an old version).
 function registerSW() {
-  navigator.serviceWorker?.register("/sw.js", { updateViaCache: S.set.ultra ? "all" : "imports" }).catch(() => {});
+  navigator.serviceWorker?.register("/sw.js", { updateViaCache: "imports" }).catch(() => {});
 }
 if ("serviceWorker" in navigator) {
   // When an update is installed, reload once so the phone runs the new version right away.

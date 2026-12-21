@@ -7,8 +7,3 @@
   Permissions-Policy: camera=(self), microphone=(self), geolocation=(), payment=(), usb=(), bluetooth=()
   Cross-Origin-Opener-Policy: same-origin
 
-# The app's background script may be cached for a day. Normal mode ignores this and checks for
-# updates on every open; Ultra saver honours it, so it checks at most once a day.
-/sw.js
-  ! Cache-Control
-  Cache-Control: private, max-age=86400

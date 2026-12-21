@@ -40,7 +40,6 @@ The app does the bare minimum and only uses data when something actually happens
   coming and going isn't broadcast to friends either.
 - **Smallest media:** photos ~15–25 KB (800 px), videos ~1.1–1.7 MB/min (480 p), and **photos load only when tapped**.
 - **Patient on bad signal:** waits 2.5× longer before giving up, so slow transfers aren't restarted (and paid for twice).
-- **App update check at most once a day** instead of on every open.
 
 Measured: with a friend opening the app 5 times and sending 3 photos, 0.4 KB instead of 2.3 KB of chat data;
 idle with the app open, 0 bytes instead of ~18 KB an hour. Trade-off on iPhone (no notifications): new messages
