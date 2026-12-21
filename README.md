@@ -20,6 +20,7 @@ unreliable mobile connections. Installs from the browser on Android and iPhone, 
 - [Cost](#cost)
 - [Security](#security)
 - [Development](#development)
+- [Admin](#admin)
 - [Versioning](#versioning)
 - [Limitations](#limitations)
 
@@ -204,6 +205,22 @@ scripts/           build.mjs (→ dist/), vapid.mjs (push key), icons.mjs (PNG i
 | `npm run dev` | Build and run locally at http://localhost:8787 (rebuilds on change) |
 | `npm run build` | Build `dist/` only |
 | `npm run deploy` | Build and publish to Cloudflare |
+
+## Admin
+
+`npm run admin` shows the live app's storage (database size against the free 5 GB, media, messages) and every
+user: ID, username, when they joined, last seen, friends, messages sent, and whether notifications and Ultra saver
+are on. Add `-- --local` for the local server.
+
+It needs an admin key, kept in a git-ignored `.admin-key` file and as the `ADMIN_KEY` secret on Cloudflare:
+
+```powershell
+node scripts/admin.mjs --new-key                 # creates .admin-key
+npx wrangler secret put ADMIN_KEY < .admin-key  # gives the server the same key
+```
+
+Without the key the admin address answers "not found". Passwords can't be shown to anyone: only their one-way
+hashes are stored.
 
 ## Versioning
 

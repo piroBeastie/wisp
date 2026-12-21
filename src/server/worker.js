@@ -214,6 +214,7 @@ export class Hub extends DurableObject {
       if (p === "/ws") return this.openSocket(req, url);
       if (p === "/api/auth" && req.method === "POST") return await this.auth(await readJson(req), req.headers.get("CF-Connecting-IP") || "local");
       if (p === "/api/vapid") return json({ k: vapidPublicKey(this.env) });
+      if (p === "/api/admin" && req.method === "GET") return this.admin(req);
 
       const user = this.userByToken((req.headers.get("Authorization") || "").replace(/^Bearer /, ""));
       if (!user) return json({ e: "Please log in again" }, 401);
@@ -317,6 +318,35 @@ export class Hub extends DurableObject {
     if (sub && !value) return json({ e: "This browser's notification service isn't supported" }, 400);
     this.sql.exec("UPDATE users SET sub = ? WHERE id = ?", value, user.id);
     return json({ ok: true });
+  }
+
+  // ---------- admin (owner only) ----------
+  // Storage and users, for whoever holds the ADMIN_KEY secret (`npm run admin`). Passwords are never shown:
+  // only their PBKDF2 hashes are stored, which can't be turned back into passwords.
+  admin(req) {
+    const key = this.env.ADMIN_KEY, given = (req.headers.get("Authorization") || "").replace(/^Bearer /, "");
+    if (!key || !given || !sameHash(given, key)) return json({ e: "Not found" }, 404);
+    const one = (q, ...a) => this.sql.exec(q, ...a).one();
+    const users = this.sql
+      .exec(
+        `SELECT u.id, u.name, u.ts, u.seen, (u.sub IS NOT NULL) AS push, u.lean,
+           (SELECT COUNT(*) FROM friends f WHERE f.a = u.id) AS friends,
+           (SELECT COUNT(*) FROM msgs m WHERE m.frm = u.id) AS sent
+         FROM users u ORDER BY u.id`,
+      )
+      .toArray()
+      .map((u) => ({ id: u.id, name: u.name, joined: u.ts, lastSeen: this.online(u.id) ? "online" : u.seen || null, friends: u.friends, sent: u.sent, notifications: !!u.push, ultraSaver: !!u.lean }));
+    return json({
+      storage: {
+        databaseBytes: this.ctx.storage.sql.databaseSize,
+        freeLimitBytes: 5e9,
+        media: one("SELECT COUNT(*) AS n, COALESCE(SUM(size), 0) AS bytes FROM media WHERE done = 1"),
+        unfinishedUploads: one("SELECT COUNT(*) AS n FROM media WHERE done = 0").n,
+        messages: one("SELECT COUNT(*) AS n FROM msgs").n,
+        pendingRequests: one("SELECT COUNT(*) AS n FROM requests WHERE hid = 0").n,
+      },
+      users,
+    });
   }
 
   // Delete media older than 30 days, and unfinished uploads older than 2 days.

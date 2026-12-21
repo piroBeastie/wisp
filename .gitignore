@@ -8,3 +8,5 @@ dist/
 .claude/
 CLAUDE.md
 CLAUDE.local.md
+# Admin key for npm run admin (same as the ADMIN_KEY secret)
+.admin-key

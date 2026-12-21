@@ -2,6 +2,10 @@
 
 Versions follow [semver](https://semver.org): the version lives in `package.json` and is shown in Settings.
 
+## Unreleased (server and tools only; no app update for phones)
+
+- `npm run admin`: storage and user overview for the owner, protected by an `ADMIN_KEY` secret.
+
 ## 1.0.0 (2026-12-21)
 
 First release.

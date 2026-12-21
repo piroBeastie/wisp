@@ -9,7 +9,8 @@
     "deploy": "wrangler deploy",
     "vapid": "node scripts/vapid.mjs",
     "icons": "node scripts/icons.mjs",
-    "build": "node scripts/build.mjs"
+    "build": "node scripts/build.mjs",
+    "admin": "node scripts/admin.mjs"
   },
   "devDependencies": {
     "wrangler": "^4.0.0",
