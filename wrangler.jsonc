@@ -11,6 +11,12 @@
     "bindings": [{ "name": "HUB", "class_name": "Hub" }]
   },
   "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Hub"] }],
+  // Edge rate limits per network, checked before a request reaches the database.
+  // AUTH: log in / sign up attempts. API: everything else (photo pieces, downloads, friend adds…).
+  "ratelimits": [
+    { "name": "AUTH_LIMIT", "namespace_id": "1001", "simple": { "limit": 10, "period": 60 } },
+    { "name": "API_LIMIT", "namespace_id": "1002", "simple": { "limit": 300, "period": 60 } }
+  ],
   "observability": { "enabled": true }
   // Secrets (set with `npx wrangler secret put NAME`):
 

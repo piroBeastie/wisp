@@ -6,13 +6,41 @@ const MAX_UPLOAD = 40_000_000; // 40 MB hard cap per file
 const KEEP_MEDIA_MS = 30 * 864e5; // photos/videos are deleted from the server after 30 days
 const PAGE = 300; // messages per sync page
 
+// Rate limits: [how many, per how long]. Generous for real people, tight for scripts.
+const LIMITS = {
+  wrongPass: [8, 15 * 60e3], // wrong passwords for one username, then that username is locked for the rest of the window
+  wrongPassIp: [30, 60 * 60e3], // wrong passwords from one network
+  create: [5, 864e5], // new accounts from one network per day
+  friend: [30, 60 * 60e3], // friend lookups per user per hour (also stops guessing usernames)
+  upBytes: [500e6, 864e5], // upload bytes per user per day
+  msg: [60, 60e3], // messages per user per minute
+  sync: [30, 60e3], // history requests per user per minute
+};
+const MAX_OPEN_UPLOADS = 8; // unfinished uploads per user
+// Only types the app makes (no SVG or HTML, which could carry scripts).
+const MEDIA_TYPES = /^(image\/(jpeg|webp|png|gif|avif)|video\/(mp4|webm|quicktime|3gpp|x-matroska))$/;
+// Notifications may only go to real browser push services, never to any other address.
+const PUSH_HOSTS = /^https:\/\/([\w-]+\.)*(fcm\.googleapis\.com|push\.services\.mozilla\.com|push\.apple\.com|notify\.windows\.com)\//;
+
 const te = new TextEncoder();
 const json = (d, status = 200) =>
   new Response(JSON.stringify(d), {
     status,
-    headers: { "Content-Type": "application/json", "Cache-Control": "no-store" },
+    headers: { "Content-Type": "application/json", "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff" },
   });
 const randomId = (bytes) => b64u.enc(crypto.getRandomValues(new Uint8Array(bytes)));
+const mins = (ms) => Math.max(1, Math.ceil(ms / 60e3));
+// Small JSON bodies only (a huge body is never a real request).
+async function readJson(req) {
+  const t = await req.text();
+  if (t.length > 65_536) throw new Error("Request too large");
+  return JSON.parse(t || "null") || {};
+}
+// Compares without leaking, through timing, how much of a password hash matched.
+function sameHash(a, b) {
+  const x = te.encode(a), y = te.encode(b);
+  return x.length === y.length && crypto.subtle.timingSafeEqual(x, y);
+}
 
 async function hashPassword(pass, salt) {
   const key = await crypto.subtle.importKey("raw", te.encode(pass), "PBKDF2", false, ["deriveBits"]);
@@ -21,9 +49,14 @@ async function hashPassword(pass, salt) {
 }
 
 export default {
-  fetch(req, env) {
+  async fetch(req, env) {
     const { pathname } = new URL(req.url);
     if (pathname.startsWith("/api/") || pathname === "/ws") {
+      // Floods from one network are turned away here, at Cloudflare's edge.
+      const ip = req.headers.get("CF-Connecting-IP") || "local";
+      const limiter = pathname === "/api/auth" ? env.AUTH_LIMIT : env.API_LIMIT;
+      if (limiter && !(await limiter.limit({ key: ip })).success)
+        return json({ e: pathname === "/api/auth" ? "Too many tries. Wait a minute." : "Too many requests. Wait a minute." }, 429);
       return env.HUB.get(env.HUB.idFromName("main")).fetch(req);
     }
     return env.ASSETS.fetch(req);
@@ -45,13 +78,41 @@ export class Hub extends DurableObject {
       CREATE INDEX IF NOT EXISTS msgs_too ON msgs (too, id);
       CREATE TABLE IF NOT EXISTS media (id TEXT PRIMARY KEY, owner INTEGER, type TEXT, size INTEGER, ts INTEGER);
       CREATE TABLE IF NOT EXISTS chunks (id TEXT, i INTEGER, data BLOB, PRIMARY KEY (id, i));
+      CREATE TABLE IF NOT EXISTS hits (k TEXT PRIMARY KEY, n INTEGER, until INTEGER);
+      CREATE INDEX IF NOT EXISTS msgs_m ON msgs (m);
     `);
+    this.mem = new Map(); // fast per-minute counters for chat messages (no disk write per message)
     // Older databases: media rows get a "done" flag (existing rows count as complete).
     try {
       this.sql.exec("ALTER TABLE media ADD COLUMN done INTEGER DEFAULT 1");
     } catch {}
     // Keep-alive pings are answered without waking the object up.
     ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair("p", "o"));
+  }
+
+  // ---------- rate limits ----------
+  // Fixed-window counter kept on disk (survives restarts). Returns false once the limit is used up.
+  hit(key, [max, ms], add = 1) {
+    const now = Date.now();
+    const r = this.sql.exec("SELECT n, until FROM hits WHERE k = ?", key).toArray()[0];
+    if (!r || r.until <= now) {
+      this.sql.exec("INSERT OR REPLACE INTO hits (k, n, until) VALUES (?, ?, ?)", key, add, now + ms);
+      return add <= max;
+    }
+    if (r.n + add > max) return false;
+    this.sql.exec("UPDATE hits SET n = n + ? WHERE k = ?", add, key);
+    return true;
+  }
+  // Milliseconds until the limit frees up again (0 = not blocked). Doesn't count anything.
+  blocked(key, [max]) {
+    const r = this.sql.exec("SELECT n, until FROM hits WHERE k = ?", key).toArray()[0];
+    return r && r.until > Date.now() && r.n >= max ? r.until - Date.now() : 0;
+  }
+  allow(key, [max, ms]) {
+    const now = Date.now();
+    let r = this.mem.get(key);
+    if (!r || r.until <= now) this.mem.set(key, (r = { n: 0, until: now + ms }));
+    return ++r.n <= max ? 0 : r.until - now;
   }
 
   // ---------- helpers ----------
@@ -99,34 +160,36 @@ export class Hub extends DurableObject {
     const p = url.pathname;
     try {
       if (p === "/ws") return this.openSocket(req, url);
-      if (p === "/api/auth" && req.method === "POST") return await this.auth(await req.json());
+      if (p === "/api/auth" && req.method === "POST") return await this.auth(await readJson(req), req.headers.get("CF-Connecting-IP") || "local");
       if (p === "/api/vapid") return json({ k: vapidPublicKey(this.env) });
 
       const user = this.userByToken((req.headers.get("Authorization") || "").replace(/^Bearer /, ""));
       if (!user) return json({ e: "Please log in again" }, 401);
 
-      if (p === "/api/friend" && req.method === "POST") return this.addFriend(await req.json(), user);
+      if (p === "/api/friend" && req.method === "POST") return this.addFriend(await readJson(req), user);
       if (p === "/api/up" && req.method === "POST") return await this.upload(req, user);
-      if (p === "/api/up/new" && req.method === "POST") return this.upNew(await req.json(), user);
+      if (p === "/api/up/new" && req.method === "POST") return this.upNew(await readJson(req), user);
       const piece = p.match(/^\/api\/up\/([\w-]+)$/);
       if (piece && req.method === "PUT") return await this.upPiece(piece[1], +url.searchParams.get("at"), req, user);
-      if (p.startsWith("/api/m/")) return this.download(p.slice(7), req.headers.get("Range"));
-      if (p === "/api/sub" && req.method === "POST") return this.subscribe(await req.json(), user);
+      if (p.startsWith("/api/m/")) return this.download(p.slice(7), req.headers.get("Range"), user);
+      if (p === "/api/sub" && req.method === "POST") return this.subscribe(await readJson(req), user);
       return json({ e: "Not found" }, 404);
     } catch (e) {
       return json({ e: e.message || String(e) }, 400);
     }
   }
 
-  async auth({ name, pass, create }) {
+  async auth({ name, pass, create }, ip) {
     name = String(name || "").trim().replace(/^@/, "");
     pass = String(pass || "");
     if (!/^[a-zA-Z0-9_.]{3,20}$/.test(name)) return json({ e: "Username: 3–20 letters, numbers, _ or ." }, 400);
     if (pass.length < 6) return json({ e: "Password must be at least 6 characters" }, 400);
+    if (pass.length > 200) return json({ e: "Password is too long (200 characters max)" }, 400);
     const u = this.sql.exec("SELECT * FROM users WHERE name = ?", name).toArray()[0];
 
     if (create) {
       if (u) return json({ e: "That username is taken" }, 409);
+      if (!this.hit("create:" + ip, LIMITS.create)) return json({ e: "Too many new accounts from this network today. Try again tomorrow." }, 429);
       const salt = crypto.getRandomValues(new Uint8Array(16));
       const token = randomId(24);
       this.sql.exec(
@@ -137,11 +200,20 @@ export class Hub extends DurableObject {
       return json({ id, name, token });
     }
     if (!u) return json({ e: "No account with that username" }, 404);
-    if ((await hashPassword(pass, b64u.dec(u.salt))) !== u.pw) return json({ e: "Wrong password" }, 403);
+    // Locked usernames and networks are refused before the (slow) password check runs.
+    const wait = this.blocked("pw:" + u.id, LIMITS.wrongPass) || this.blocked("pwip:" + ip, LIMITS.wrongPassIp);
+    if (wait) return json({ e: `Too many wrong passwords. Try again in ${mins(wait)} min.` }, 429);
+    if (!sameHash(await hashPassword(pass, b64u.dec(u.salt)), u.pw)) {
+      this.hit("pw:" + u.id, LIMITS.wrongPass);
+      this.hit("pwip:" + ip, LIMITS.wrongPassIp);
+      return json({ e: "Wrong password" }, 403);
+    }
+    this.sql.exec("DELETE FROM hits WHERE k = ?", "pw:" + u.id); // the right password clears the count
     return json({ id: u.id, name: u.name, token: u.token });
   }
 
   addFriend({ name }, user) {
+    if (!this.hit("friend:" + user.id, LIMITS.friend)) return json({ e: "Too many friend requests. Try again in an hour." }, 429);
     name = String(name || "").trim().replace(/^@/, "");
     const f = this.sql.exec("SELECT id, name FROM users WHERE name = ?", name).toArray()[0];
     if (!f) return json({ e: `No one is called “${name}”` }, 404);
@@ -154,19 +226,21 @@ export class Hub extends DurableObject {
 
   subscribe(sub, user) {
     let value = null;
-    if (sub && typeof sub.endpoint === "string" && sub.endpoint.startsWith("https://") && sub.keys?.p256dh && sub.keys?.auth) {
+    if (sub && typeof sub.endpoint === "string" && PUSH_HOSTS.test(sub.endpoint) && sub.keys?.p256dh && sub.keys?.auth) {
       value = JSON.stringify({ endpoint: sub.endpoint, keys: { p256dh: sub.keys.p256dh, auth: sub.keys.auth } });
     }
+    if (sub && !value) return json({ e: "This browser's notification service isn't supported" }, 400);
     this.sql.exec("UPDATE users SET sub = ? WHERE id = ?", value, user.id);
     return json({ ok: true });
   }
 
   async upload(req, user) {
     const type = (req.headers.get("Content-Type") || "").split(";")[0];
-    if (!/^(image|video)\/[\w.+-]+$/.test(type)) return json({ e: "Only photos and videos" }, 415);
+    if (!MEDIA_TYPES.test(type)) return json({ e: "Only photos and videos" }, 415);
     if (+req.headers.get("Content-Length") > MAX_UPLOAD) return json({ e: "File is too large" }, 413);
     const buf = new Uint8Array(await req.arrayBuffer());
     if (!buf.length || buf.length > MAX_UPLOAD) return json({ e: "File is empty or too large" }, 413);
+    if (!this.hit("up:" + user.id, LIMITS.upBytes, buf.length)) return json({ e: "Daily upload limit reached (500 MB). Try again tomorrow." }, 429);
 
     const id = randomId(12);
     for (let i = 0, n = 0; i < buf.length; i += CHUNK, n++) {
@@ -184,6 +258,7 @@ export class Hub extends DurableObject {
     const where = "ts < ? OR (done = 0 AND ts < ?)";
     this.sql.exec(`DELETE FROM chunks WHERE id IN (SELECT id FROM media WHERE ${where})`, old, stale);
     this.sql.exec(`DELETE FROM media WHERE ${where}`, old, stale);
+    this.sql.exec("DELETE FROM hits WHERE until < ?", Date.now());
   }
 
   // ---- resumable uploads: the phone sends pieces; after a dropout it continues where the server stopped ----
@@ -193,8 +268,11 @@ export class Hub extends DurableObject {
   upNew({ type, size }, user) {
     type = String(type || "").split(";")[0];
     size = Math.floor(+size);
-    if (!/^(image|video)\/[\w.+-]+$/.test(type)) return json({ e: "Only photos and videos" }, 415);
+    if (!MEDIA_TYPES.test(type)) return json({ e: "Only photos and videos" }, 415);
     if (!(size > 0) || size > MAX_UPLOAD) return json({ e: "File is empty or too large" }, 413);
+    const open = this.sql.exec("SELECT COUNT(*) AS n FROM media WHERE owner = ? AND done = 0 AND ts > ?", user.id, Date.now() - 2 * 864e5).one().n;
+    if (open >= MAX_OPEN_UPLOADS) return json({ e: "Too many uploads at once. Wait for the others to finish." }, 429);
+    if (!this.hit("up:" + user.id, LIMITS.upBytes, size)) return json({ e: "Daily upload limit reached (500 MB). Try again tomorrow." }, 429);
     const id = randomId(12);
     this.sql.exec("INSERT INTO media (id, owner, type, size, ts, done) VALUES (?, ?, ?, ?, ?, 0)", id, user.id, type, size, Date.now());
     this.tidy();
@@ -217,9 +295,12 @@ export class Hub extends DurableObject {
   }
 
   // Supports "Range: bytes=N-" so an interrupted download continues instead of starting over.
-  download(id, range) {
-    const info = this.sql.exec("SELECT type, size FROM media WHERE id = ? AND done = 1", id).toArray()[0];
+  // Only the sender and the person it was sent to can download a file.
+  download(id, range, user) {
+    const info = this.sql.exec("SELECT owner, type, size FROM media WHERE id = ? AND done = 1", id).toArray()[0];
     if (!info) return json({ e: "File expired" }, 404);
+    if (info.owner !== user.id && !this.sql.exec("SELECT 1 FROM msgs WHERE m = ? AND too = ? LIMIT 1", id, user.id).toArray().length)
+      return json({ e: "File expired" }, 404);
     const from = Math.min(+(/^bytes=(\d+)-$/.exec(range || "") || [])[1] || 0, info.size);
     const out = new Uint8Array(info.size - from);
     let pos = 0, o = 0;
@@ -232,7 +313,14 @@ export class Hub extends DurableObject {
       }
       pos += part.length;
     }
-    const headers = { "Content-Type": info.type, "Cache-Control": "private, max-age=31536000, immutable", "Accept-Ranges": "bytes" };
+    const headers = {
+      "Content-Type": MEDIA_TYPES.test(info.type) ? info.type : "application/octet-stream",
+      "Cache-Control": "private, max-age=31536000, immutable",
+      "Accept-Ranges": "bytes",
+      // A file can never run as a page, even if someone opens its address directly.
+      "X-Content-Type-Options": "nosniff",
+      "Content-Security-Policy": "sandbox; default-src 'none'",
+    };
     if (from) headers["Content-Range"] = `bytes ${from}-${info.size - 1}/${info.size}`;
     return new Response(out, { status: from ? 206 : 200, headers });
   }
@@ -241,11 +329,16 @@ export class Hub extends DurableObject {
   openSocket(req, url) {
     if (req.headers.get("Upgrade") !== "websocket") return json({ e: "Expected a WebSocket" }, 426);
     const [client, server] = Object.values(new WebSocketPair());
-    const user = this.userByToken(url.searchParams.get("t"));
+    // The login token travels in the WebSocket protocol header, not the address (addresses end up in logs).
+    // "?t=" is only for copies of the app cached before this change; they update themselves on next open.
+    const proto = (req.headers.get("Sec-WebSocket-Protocol") || "").split(",").map((x) => x.trim());
+    const viaHeader = proto[0] === "wisp";
+    const headers = viaHeader ? { "Sec-WebSocket-Protocol": "wisp" } : {};
+    const user = this.userByToken(viaHeader ? proto[1] : url.searchParams.get("t"));
     if (!user) {
       server.accept();
       server.close(4001, "auth");
-      return new Response(null, { status: 101, webSocket: client });
+      return new Response(null, { status: 101, webSocket: client, headers });
     }
     const wasOnline = this.online(user.id);
     this.ctx.acceptWebSocket(server, [String(user.id)]);
@@ -254,11 +347,11 @@ export class Hub extends DurableObject {
       JSON.stringify({ a: "h", me: user.id, fs: this.friends(user.id), ...this.since(user.id, +url.searchParams.get("a") || 0) }),
     );
     if (!wasOnline) this.sendTo(this.friendIds(user.id), { a: "o", i: user.id, on: 1 });
-    return new Response(null, { status: 101, webSocket: client });
+    return new Response(null, { status: 101, webSocket: client, headers });
   }
 
   async webSocketMessage(ws, data) {
-    if (typeof data !== "string") return;
+    if (typeof data !== "string" || data.length > 20_000) return;
     let d;
     try {
       d = JSON.parse(data);
@@ -266,6 +359,9 @@ export class Hub extends DurableObject {
       return;
     }
     const { u } = ws.deserializeAttachment();
+    // Over the limit: tell the app to wait and resend (it keeps the message queued).
+    const slow = d.a === "s" ? this.allow("s" + u, LIMITS.msg) : d.a === "y" ? this.allow("y" + u, LIMITS.sync) : 0;
+    if (slow) return ws.send(JSON.stringify({ a: "r", c: d.c, w: slow }));
     if (d.a === "s") await this.send(u, d, ws);
     else if (d.a === "y") ws.send(JSON.stringify({ a: "b", ...this.since(u, +d.i || 0) }));
   }

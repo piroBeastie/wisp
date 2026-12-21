@@ -384,7 +384,8 @@ function connect() {
   if (S.ws || !S.token || document.hidden) return;
   clearTimeout(retryT);
   const proto = location.protocol === "https:" ? "wss" : "ws";
-  const ws = new WebSocket(`${proto}://${location.host}/ws?t=${S.token}&a=${S.lastId}`);
+  // The login token goes in the protocol header, not the address (addresses end up in server logs).
+  const ws = new WebSocket(`${proto}://${location.host}/ws?a=${S.lastId}`, ["wisp", S.token]);
   S.ws = ws;
   S.sent = new Set();
   openT = setTimeout(() => S.ws === ws && ws.readyState !== 1 && ws.close(), 20_000); // never wait forever
@@ -441,6 +442,12 @@ async function onData(d) {
     if (d.more) wsSend({ a: "y", i: S.lastId });
   } else if (d.a === "f") setFriends(d.fs);
   else if (d.a === "o") setPresence(d.i, d.on, d.t);
+  else if (d.a === "r") {
+    // Sending too fast: the server asks to wait, then the queued message goes again.
+    if (d.c) S.sent.delete(d.c);
+    clearTimeout(retryT2);
+    retryT2 = setTimeout(flush, Math.min(d.w || 5000, 60_000));
+  }
 }
 
 function setFriends(fs) {
@@ -672,6 +679,7 @@ function showLogin() {
       else if (e.status === 409) showErr(msg, `${who} is taken`, "Try a different username.", nameF);
       else if (/Password/.test(e.message)) showErr(msg, "Password too short", "Use at least 6 characters.", passF);
       else if (/Username/.test(e.message)) showErr(msg, "That username won't work", "Use 3–20 letters, numbers, _ or .", nameF);
+      else if (e.status === 429) showErr(msg, e.message, "", e.message.includes("password") ? passF : null);
       else showErr(msg, "Couldn't log in", e.message);
       btn.disabled = false;
       label.textContent = create ? "Create account" : "Log in";
@@ -1178,6 +1186,7 @@ function addFriendSheet() {
     } catch (e) {
       if (offline(e)) showErr(msg, "No connection", "Check your signal and try again.");
       else if (e.status === 404) showErr(msg, `No one called @${name}`, "Check the spelling. Usernames have no spaces.", field);
+      else if (e.status === 429) showErr(msg, e.message, "", field);
       else showErr(msg, "Couldn't add them", e.message, field);
       btn.disabled = false;
       label.textContent = "Add friend";
