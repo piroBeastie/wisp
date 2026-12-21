@@ -952,7 +952,13 @@ async function openChat(pid, push = true, anim = "push", kb = false) {
     bar);
   list.scrollTop = list.scrollHeight;
   late.splice(0).forEach(renderMsg);
-  if (kb) ta.focus({ preventScroll: true }); // keyboard up straight away, like Snapchat
+  // Keyboard up straight away, like Snapchat. On Android it waits for the slide to finish: the keyboard
+  // shrinks the page, and doing that mid-slide made the chat re-lay itself out and jitter.
+  // (iPhone already has the keyboard up from the tap, so the field takes it over at once.)
+  if (kb) {
+    if (IOS) ta.focus({ preventScroll: true });
+    else Promise.race([moving, sleep(450)]).then(() => S.peer === pid && ta.isConnected && ta.focus({ preventScroll: true }));
+  }
 }
 
 // iPhone only opens the keyboard for a field focused during the tap itself. So the tap focuses a tiny
@@ -1123,13 +1129,13 @@ function mediaEl(m) {
   const show = async (blob, key) => {
     const u = mediaUrl(key, blob);
     if (m.k === "i") {
-      const img = h("img", { src: u, alt: "Photo", onclick: () => viewer(u, blob) });
+      const img = h("img", { src: u, alt: "Photo", decoding: "async", onclick: () => viewer(u, blob) });
       await img.decode().catch(() => {}); // decoded before it appears, so scrolling and sliding stay smooth
       return fill(box, img);
     }
     // Video: a still picture and ▶ until tapped.
     const play = h("button", { class: "pill", "aria-label": "Play video" }, `▶ ${x.d ? fmtDur(x.d) : "Play"}`);
-    const pic = h("img", { class: "still", alt: "" });
+    const pic = h("img", { class: "still", alt: "", decoding: "async" });
     if (m.h) pic.src = m.h;
     play.onclick = (e) => (e.stopPropagation(), playVideo(box, u, pic.getAttribute("src")));
     fill(box, m.h ? pic : null, play, saveBtn(blob));
