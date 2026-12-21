@@ -28,7 +28,26 @@ connection or Data Saver is on. The app's data meter uses the measured costs abo
 Example day: 2 hours of chatting with 300 texts, 30 photos and 5 one-minute videos (sent plus received)
 uses about **10–17 MB**, mostly the videos. Everything except photos and videos is under 0.5 MB.
 
-**Ultra saver** (Settings): turns off online status, last seen and the blurry photo previews. The server then stops sending them to that phone, about 80% less background chat data (measured: 0.4 KB instead of 2.3 KB for a friend opening the app 5 times and sending 3 photos). Everything that costs data for looks is already near zero: styling and icons are about 13 KB once per install, with system fonts and no images.
+### Ultra saver (Settings): for almost no internet
+
+The app does the bare minimum and only uses data when something actually happens:
+
+- **No keep-alive pings.** After 90 s of quiet the connection closes. New messages arrive as Android
+  notifications (over the connection the phone keeps for Google services anyway), with the **full text**
+  in the notification, so you can read them without opening the app.
+- The app reconnects only when you open it, send something, a notification arrives, or you tap **↻ Refresh**.
+- **No online status, last seen or blurry previews** (the server stops sending them), and your own
+  coming and going isn't broadcast to friends either.
+- **Smallest media:** photos ~15–25 KB (800 px), videos ~1.1–1.7 MB/min (480 p), and **photos load only when tapped**.
+- **Patient on bad signal:** waits 2.5× longer before giving up, so slow transfers aren't restarted (and paid for twice).
+- **App update check at most once a day** instead of on every open.
+
+Measured: with a friend opening the app 5 times and sending 3 photos, 0.4 KB instead of 2.3 KB of chat data;
+idle with the app open, 0 bytes instead of ~18 KB an hour. Trade-off on iPhone (no notifications): new messages
+show when you open the app, send, or tap Refresh.
+
+Everything that costs data for looks is already near zero: styling and icons are about 13 KB once per install,
+with system fonts and no images.
 
 ## Very weak signal (2G, dropouts)
 
