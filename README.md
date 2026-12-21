@@ -44,6 +44,7 @@ Tested through a simulated link of 50 kbps down / 25 kbps up with 0.8 s round tr
 
 - **Passwords**: never stored, only a salted PBKDF2-SHA256 hash (100,000 rounds), checked in constant time.
 - **Logins**: random 192-bit tokens, sent in a header (never in a web address, so they don't end up in logs).
+- **Friend requests**: adding someone sends a request; nobody can message you until you accept. Declining is silent (they aren't told, and re-sending doesn't bring it back), and a request notification goes out at most once a day per person.
 - **Privacy**: you can only message friends, and a photo or video can only be downloaded by its sender and the person it was sent to.
 - **Files**: only real photo/video types are accepted (no SVG or HTML), and they're served so they can never run as a page.
 - **Notifications** only go to real browser push services (Google, Mozilla, Apple, Microsoft).
@@ -58,7 +59,7 @@ Tested through a simulated link of 50 kbps down / 25 kbps up with 0.8 s round tr
 | Wrong passwords for one username | 8 per 15 min, then locked for the rest of the 15 min |
 | Wrong passwords from one network | 30 per hour |
 | New accounts from one network | 5 per day |
-| Friend lookups | 30 per hour |
+| Friend lookups / requests sent | 30 per hour, at most 50 waiting for an answer |
 | Messages | 60 per minute (extra ones wait and send automatically) |
 | Uploads | 500 MB per day, 8 unfinished at once, 40 MB per file |
 
@@ -83,7 +84,7 @@ npx wrangler secret put VAPID_JWK    # paste that line
    - **iPhone (Safari):** Share → *Add to Home Screen*. Use the Home Screen app from then on.
      iPhone can delete website data that hasn't been used for a while, but not Home Screen apps.
 2. Open the installed app and tap *Create an account*. Pick a username and password.
-3. Tap the add-friend icon (top right) and type your friend's username. You both see each other right away.
+3. Tap the add-friend icon (top right) and type your friend's username. They get a request at the top of their chats; once they tap Accept, you can talk. (If you both add each other, you're friends straight away.)
 4. Tap the camera button next to a friend: the camera opens right in the app (allow it the first time).
    Tap for a photo, hold for a video (up to 60 s), or use the bottom-left button for your gallery.
 5. **Android:** tap *Turn on* when it asks about notifications (or use Settings → New message alerts).
