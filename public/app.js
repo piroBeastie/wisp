@@ -944,7 +944,18 @@ async function openChat(pid, push = true, anim = "push", kb = false) {
   list.onscroll = () => nav.classList.toggle("solid", list.scrollTop > 8);
   let pinned = true; // at the newest message?
   list.addEventListener("scroll", () => (pinned = list.scrollHeight - list.scrollTop - list.clientHeight < 60), { passive: true });
-  if (window.ResizeObserver) new ResizeObserver(() => pinned && (list.scrollTop = list.scrollHeight)).observe(list);
+  // The keyboard opening or closing changes the page height in one step. Glide the message bar and the
+  // messages to their new place instead, so they ride up (and down) with the keyboard, like Snapchat.
+  let barTop = null;
+  if (window.ResizeObserver)
+    new ResizeObserver(() => {
+      if (pinned) list.scrollTop = list.scrollHeight;
+      if (!bar.isConnected) return;
+      const top = bar.getBoundingClientRect().top, d = barTop == null ? 0 : barTop - top;
+      barTop = top;
+      if (Math.abs(d) > 40 && !calm.matches) // (a few px = the message box growing a line: no glide)
+        for (const el of [bar, list]) el.animate([{ transform: `translateY(${d}px)` }, { transform: "none" }], { duration: 300, easing: "cubic-bezier(.2,.8,.2,1)" });
+    }).observe(list);
   renderAll(list, ms, SHOW);
   screen(anim,
     nav,
