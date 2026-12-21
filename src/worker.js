@@ -17,6 +17,7 @@ const LIMITS = {
   sync: [30, 60e3], // history requests per user per minute
 };
 const MAX_OPEN_UPLOADS = 8; // unfinished uploads per user
+const MAX_SENT_REQUESTS = 50; // friend requests waiting for an answer, per user
 // Only types the app makes (no SVG or HTML, which could carry scripts).
 const MEDIA_TYPES = /^(image\/(jpeg|webp|png|gif|avif)|video\/(mp4|webm|quicktime|3gpp|x-matroska))$/;
 // Notifications may only go to real browser push services, never to any other address.
@@ -79,6 +80,9 @@ export class Hub extends DurableObject {
       CREATE TABLE IF NOT EXISTS media (id TEXT PRIMARY KEY, owner INTEGER, type TEXT, size INTEGER, ts INTEGER);
       CREATE TABLE IF NOT EXISTS chunks (id TEXT, i INTEGER, data BLOB, PRIMARY KEY (id, i));
       CREATE TABLE IF NOT EXISTS hits (k TEXT PRIMARY KEY, n INTEGER, until INTEGER);
+      -- Friend requests. hid = 1: declined (hidden from the person asked; the sender still sees "Requested").
+      CREATE TABLE IF NOT EXISTS requests (frm INTEGER, too INTEGER, ts INTEGER, hid INTEGER DEFAULT 0, PRIMARY KEY (frm, too));
+      CREATE INDEX IF NOT EXISTS requests_too ON requests (too);
       CREATE INDEX IF NOT EXISTS msgs_m ON msgs (m);
     `);
     this.mem = new Map(); // fast per-minute counters for chat messages (no disk write per message)
@@ -133,6 +137,29 @@ export class Hub extends DurableObject {
       .toArray()
       .map((r) => [r.id, r.name, this.online(r.id) ? 1 : 0, r.seen || 0]);
   }
+  // Requests to me (waiting for my answer) and requests I sent (waiting for theirs).
+  reqs(uid) {
+    return {
+      rq: this.sql
+        .exec("SELECT u.id, u.name, r.ts FROM requests r JOIN users u ON u.id = r.frm WHERE r.too = ? AND r.hid = 0 ORDER BY r.ts DESC", uid)
+        .toArray()
+        .map((r) => [r.id, r.name, r.ts]),
+      rs: this.sql
+        .exec("SELECT u.id, u.name FROM requests r JOIN users u ON u.id = r.too WHERE r.frm = ? ORDER BY r.ts DESC", uid)
+        .toArray()
+        .map((r) => [r.id, r.name]),
+    };
+  }
+  pushReqs(ids) {
+    for (const id of new Set(ids)) this.sendTo([id], { a: "q", ...this.reqs(id) });
+  }
+  makeFriends(a, b) {
+    this.sql.exec("INSERT OR IGNORE INTO friends (a, b) VALUES (?, ?), (?, ?)", a, b, b, a);
+    this.sql.exec("DELETE FROM requests WHERE (frm = ? AND too = ?) OR (frm = ? AND too = ?)", a, b, b, a);
+    this.sendTo([a], { a: "f", fs: this.friends(a) });
+    this.sendTo([b], { a: "f", fs: this.friends(b) });
+    this.pushReqs([a, b]);
+  }
   isFriend(a, b) {
     return this.sql.exec("SELECT 1 FROM friends WHERE a = ? AND b = ?", a, b).toArray().length > 0;
   }
@@ -166,7 +193,9 @@ export class Hub extends DurableObject {
       const user = this.userByToken((req.headers.get("Authorization") || "").replace(/^Bearer /, ""));
       if (!user) return json({ e: "Please log in again" }, 401);
 
-      if (p === "/api/friend" && req.method === "POST") return this.addFriend(await readJson(req), user);
+      if (p === "/api/friend" && req.method === "POST") return await this.addFriend(await readJson(req), user);
+      if (p === "/api/friend/answer" && req.method === "POST") return this.answer(await readJson(req), user);
+      if (p === "/api/friend/cancel" && req.method === "POST") return this.cancel(await readJson(req), user);
       if (p === "/api/up" && req.method === "POST") return await this.upload(req, user);
       if (p === "/api/up/new" && req.method === "POST") return this.upNew(await readJson(req), user);
       const piece = p.match(/^\/api\/up\/([\w-]+)$/);
@@ -212,16 +241,47 @@ export class Hub extends DurableObject {
     return json({ id: u.id, name: u.name, token: u.token });
   }
 
-  addFriend({ name }, user) {
+  async addFriend({ name }, user) {
     if (!this.hit("friend:" + user.id, LIMITS.friend)) return json({ e: "Too many friend requests. Try again in an hour." }, 429);
     name = String(name || "").trim().replace(/^@/, "");
     const f = this.sql.exec("SELECT id, name FROM users WHERE name = ?", name).toArray()[0];
     if (!f) return json({ e: `No one is called “${name}”` }, 404);
     if (f.id === user.id) return json({ e: "That's you 🙂" }, 400);
-    this.sql.exec("INSERT OR IGNORE INTO friends (a, b) VALUES (?, ?), (?, ?)", user.id, f.id, f.id, user.id);
-    this.sendTo([f.id], { a: "f", fs: this.friends(f.id) });
-    this.sendTo([user.id], { a: "f", fs: this.friends(user.id) });
-    return json({ id: f.id, name: f.name });
+    if (this.isFriend(user.id, f.id)) return json({ id: f.id, name: f.name, state: "friends" });
+    // They already asked me (even if I declined before): adding them back means yes.
+    if (this.sql.exec("SELECT 1 FROM requests WHERE frm = ? AND too = ?", f.id, user.id).toArray().length) {
+      this.makeFriends(user.id, f.id);
+      return json({ id: f.id, name: f.name, state: "friends", added: true });
+    }
+    const waiting = this.sql.exec("SELECT COUNT(*) AS n FROM requests WHERE frm = ?", user.id).one().n;
+    if (waiting >= MAX_SENT_REQUESTS) return json({ e: "Too many requests waiting for an answer. Cancel some first." }, 429);
+    const fresh =
+      this.sql.exec("INSERT OR IGNORE INTO requests (frm, too, ts, hid) VALUES (?, ?, ?, 0)", user.id, f.id, Date.now()).rowsWritten > 0;
+    this.pushReqs(fresh ? [user.id, f.id] : [user.id]);
+    // A notification at most once a day per person (cancel + re-send can't be used to spam).
+    if (fresh && !this.online(f.id) && this.hit(`rqn:${user.id}:${f.id}`, [1, 864e5]))
+      await this.notify(f.id, user.id, null, "wants to be friends");
+    return json({ id: f.id, name: f.name, state: "sent" });
+  }
+
+  answer({ id, ok }, user) {
+    id = +id;
+    if (!this.sql.exec("SELECT 1 FROM requests WHERE frm = ? AND too = ? AND hid = 0", id, user.id).toArray().length)
+      return json({ ok: true }); // already answered or cancelled
+    if (ok) this.makeFriends(user.id, id);
+    else {
+      // Quietly declined: the sender isn't told, and can't send it again to pester.
+      this.sql.exec("UPDATE requests SET hid = 1 WHERE frm = ? AND too = ?", id, user.id);
+      this.pushReqs([user.id]);
+    }
+    return json({ ok: true });
+  }
+
+  cancel({ id }, user) {
+    id = +id;
+    this.sql.exec("DELETE FROM requests WHERE frm = ? AND too = ?", user.id, id);
+    this.pushReqs([user.id, id]);
+    return json({ ok: true });
   }
 
   subscribe(sub, user) {
@@ -344,7 +404,7 @@ export class Hub extends DurableObject {
     this.ctx.acceptWebSocket(server, [String(user.id)]);
     server.serializeAttachment({ u: user.id });
     server.send(
-      JSON.stringify({ a: "h", me: user.id, fs: this.friends(user.id), ...this.since(user.id, +url.searchParams.get("a") || 0) }),
+      JSON.stringify({ a: "h", me: user.id, fs: this.friends(user.id), ...this.reqs(user.id), ...this.since(user.id, +url.searchParams.get("a") || 0) }),
     );
     if (!wasOnline) this.sendTo(this.friendIds(user.id), { a: "o", i: user.id, on: 1 });
     return new Response(null, { status: 101, webSocket: client, headers });
@@ -418,13 +478,15 @@ export class Hub extends DurableObject {
     if (!this.online(to)) await this.notify(to, u, msg);
   }
 
-  async notify(to, from, m) {
+  // A message (m), or a friend request (m = null, with its text).
+  async notify(to, from, m, text) {
     const row = this.sql.exec("SELECT sub FROM users WHERE id = ?", to).toArray()[0];
     if (!row?.sub || !this.env.VAPID_JWK) return;
     const name = this.sql.exec("SELECT name FROM users WHERE id = ?", from).one().name;
-    const body = m.k === "t" ? m.b.slice(0, 100) : m.k === "i" ? "📷 Photo" : "🎥 Video";
+    const body = !m ? text : m.k === "t" ? m.b.slice(0, 100) : m.k === "i" ? "📷 Photo" : "🎥 Video";
+    const data = m ? { f: name, i: from, b: body } : { f: name, i: from, b: body, r: 1 };
     try {
-      const r = await sendPush(JSON.parse(row.sub), JSON.stringify({ f: name, i: from, b: body }), this.env, "c" + from);
+      const r = await sendPush(JSON.parse(row.sub), JSON.stringify(data), this.env, (m ? "c" : "r") + from);
       if (r.status === 404 || r.status === 410) this.sql.exec("UPDATE users SET sub = NULL WHERE id = ?", to);
     } catch (e) {
       console.log("push failed", e);

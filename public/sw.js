@@ -1,6 +1,6 @@
 // Service worker: keeps the app itself on the phone (no re-downloads) and shows Android notifications.
 // Bump VERSION whenever you change files in /public, so phones pick up the new app.
-const VERSION = "wisp-33";
+const VERSION = "wisp-34";
 const SHELL = ["/", "/app.js", "/manifest.webmanifest", "/icon.svg", "/icon-192.png"];
 
 self.addEventListener("install", (e) => {
@@ -51,10 +51,10 @@ self.addEventListener("push", (e) => {
   e.waitUntil(
     self.registration.showNotification(d.f || "New message", {
       body: d.b || "",
-      tag: "c" + (d.i ?? ""),
+      tag: (d.r ? "r" : "c") + (d.i ?? ""),
       renotify: true,
       icon: "/icon-192.png",
-      data: { i: d.i },
+      data: { i: d.r ? null : d.i }, // a friend request opens the chat list, a message opens its chat
     }),
   );
 });

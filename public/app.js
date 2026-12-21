@@ -114,6 +114,8 @@ const S = {
   token: LS.get("token"),
   me: LS.get("me"), // {id, name}
   friends: LS.get("friends", {}), // id -> {n, on, seen}
+  rq: LS.get("rq", []), // friend requests to me: [[id, name, ts]]
+  rs: LS.get("rs", []), // requests I sent, waiting for an answer: [[id, name]]
   lastId: LS.get("lastId", 0),
   last: LS.get("last", {}), // friend id -> {t, b, f}
   unread: LS.get("unread", {}),
@@ -432,6 +434,7 @@ async function onData(d) {
   if (d.a === "h") {
     S.ready = true;
     setFriends(d.fs);
+    if (d.rq) setReqs(d.rq, d.rs);
     updateStatus();
     await addMsgs(d.ms);
     if (d.more) wsSend({ a: "y", i: S.lastId });
@@ -441,6 +444,7 @@ async function onData(d) {
     await addMsgs(d.ms);
     if (d.more) wsSend({ a: "y", i: S.lastId });
   } else if (d.a === "f") setFriends(d.fs);
+  else if (d.a === "q") setReqs(d.rq, d.rs);
   else if (d.a === "o") setPresence(d.i, d.on, d.t);
   else if (d.a === "r") {
     // Sending too fast: the server asks to wait, then the queued message goes again.
@@ -453,10 +457,46 @@ async function onData(d) {
 function setFriends(fs) {
   const next = Object.fromEntries((fs || []).map(([id, n, on, seen]) => [id, { n, on, seen }]));
   const changed = JSON.stringify(next) !== JSON.stringify(S.friends);
+  for (const id of Object.keys(next)) if (!S.friends[id] && S.rs.some(([r]) => r === +id)) toast(`${next[id].n} accepted your request`);
   S.friends = next;
   LS.set("friends", next);
   if (changed) refreshList();
 }
+
+function setReqs(rq = [], rs = []) {
+  const changed = JSON.stringify([rq, rs]) !== JSON.stringify([S.rq, S.rs]);
+  S.rq = rq;
+  S.rs = rs;
+  LS.set("rq", rq);
+  LS.set("rs", rs);
+  if (changed) refreshList();
+}
+async function answerReq(id, n, ok, row) {
+  const btns = row.querySelectorAll("button");
+  btns.forEach((b) => (b.disabled = true));
+  try {
+    await api("/api/friend/answer", { method: "POST", body: JSON.stringify({ id, ok }) });
+    if (ok && !S.friends[id]) (S.friends[id] = { n, on: 0, seen: 0 }), LS.set("friends", S.friends);
+    setReqs(S.rq.filter(([r]) => r !== id), S.rs);
+    refreshList();
+    if (ok) toast(`You and ${n} are now friends`);
+  } catch (e) {
+    toast(offline(e) ? "No connection. Try again." : e.message);
+    btns.forEach((b) => (b.disabled = false));
+  }
+}
+async function cancelReq(id, n, btn) {
+  btn.disabled = true;
+  try {
+    await api("/api/friend/cancel", { method: "POST", body: JSON.stringify({ id }) });
+    setReqs(S.rq, S.rs.filter(([r]) => r !== id));
+    toast(`Request to ${n} cancelled`);
+  } catch (e) {
+    toast(offline(e) ? "No connection. Try again." : e.message);
+    btn.disabled = false;
+  }
+}
+const initial = (n) => h("span", { class: "av" }, n[0].toUpperCase());
 
 function setPresence(id, on, t) {
   const f = S.friends[id];
@@ -759,7 +799,22 @@ function listBody(stagger) {
       h("button", { class: "go", onclick: async () => (hint.remove(), await enablePush()) }, "Turn on"));
     out.push(hint);
   }
-  if (!fr.length) {
+  // Friend requests to me: accept or decline right here.
+  if (S.rq.length) {
+    out.push(h("div", { class: "sec mono" }, "Requests"));
+    const box = h("div", { class: "list" });
+    for (const [id, n] of S.rq) {
+      const row = h("div", { class: `row req${stagger ? " rise" : ""}` });
+      row.append(
+        initial(n),
+        h("div", { class: "t" }, h("div", { class: "n" }, h("span", {}, n)), h("div", { class: "p" }, h("span", {}, "Wants to be friends"))),
+        h("button", { class: "dec", "aria-label": `Decline ${n}`, onclick: () => answerReq(id, n, false, row) }, ico(I.x, 1.8)),
+        h("button", { class: "acc", onclick: () => answerReq(id, n, true, row) }, "Accept"));
+      box.append(row);
+    }
+    out.push(box);
+  }
+  if (!fr.length && !S.rq.length) {
     out.push(h("div", { class: `empty${stagger ? " rise" : ""}`, style: "--d:120ms" },
       h("h2", {}, "Quiet in here."),
       h("p", {}, `Add a friend by their username to start. Yours is @${S.me.name}.`),
@@ -782,6 +837,19 @@ function listBody(stagger) {
     list.append(row);
   });
   out.push(list);
+  // Requests I sent, until they answer.
+  if (S.rs.length) {
+    out.push(h("div", { class: "sec mono" }, "Sent"));
+    const box = h("div", { class: "list" });
+    for (const [id, n] of S.rs) {
+      const btn = h("button", { class: "cancel" }, "Cancel");
+      btn.onclick = () => cancelReq(id, n, btn);
+      box.append(h("div", { class: "row req sent" }, initial(n),
+        h("div", { class: "t" }, h("div", { class: "n" }, h("span", {}, n)), h("div", { class: "p" }, h("span", {}, "Waiting for them to accept"))),
+        btn));
+    }
+    out.push(box);
+  }
   return out;
 }
 
@@ -1160,36 +1228,41 @@ function addFriendSheet() {
   const msg = h("div", { class: "err", role: "alert" });
   const field = h("div", { class: "field" }, h("label", { class: "mono", for: "f-friend" }, "Their username"), inp);
   inp.addEventListener("input", () => clearErr(msg));
-  const label = h("span", {}, "Add friend");
+  const label = h("span", {}, "Send request");
   const btn = h("button", { class: "btn" }, label, ico(I.arrow));
   const close = sheet("Add a friend", h("div", { class: "sheet-b" },
     field,
     msg,
-    h("p", { class: "muted small" }, `Your username is @${S.me.name}. Share it so friends can add you too.`),
+    h("p", { class: "muted small" }, `They'll get a request to accept. Your username is @${S.me.name}: share it so friends can add you too.`),
     btn));
   btn.onclick = async () => {
     const name = inp.value.trim().replace(/^@/, "");
     if (!name) return showErr(msg, "Type their username", "It's the name they log in with.", field);
     if (name.toLowerCase() === S.me.name.toLowerCase()) return showErr(msg, "That's your own username", "Type your friend's username instead.", field);
     btn.disabled = true;
-    label.textContent = "Adding…";
+    label.textContent = "Sending…";
     clearErr(msg);
     try {
       const r = await api("/api/friend", { method: "POST", body: JSON.stringify({ name }) });
-      const already = !!S.friends[r.id];
-      if (!already) S.friends[r.id] = { n: r.name, on: 0, seen: 0 };
-      LS.set("friends", S.friends);
       inp.blur();
       close();
-      refreshList();
-      toast(already ? `You're already friends with ${r.name}` : `${r.name} added`);
+      if (r.state === "sent") {
+        if (!S.rs.some(([i]) => i === r.id)) setReqs(S.rq, [[r.id, r.name], ...S.rs]);
+        toast(`Request sent to ${r.name}`);
+      } else {
+        // Already friends, or they had asked me first (so this was a yes).
+        if (!S.friends[r.id]) (S.friends[r.id] = { n: r.name, on: 0, seen: 0 }), LS.set("friends", S.friends);
+        if (r.added) setReqs(S.rq.filter(([i]) => i !== r.id), S.rs);
+        refreshList();
+        toast(r.added ? `You and ${r.name} are now friends` : `You're already friends with ${r.name}`);
+      }
     } catch (e) {
       if (offline(e)) showErr(msg, "No connection", "Check your signal and try again.");
       else if (e.status === 404) showErr(msg, `No one called @${name}`, "Check the spelling. Usernames have no spaces.", field);
       else if (e.status === 429) showErr(msg, e.message, "", field);
       else showErr(msg, "Couldn't add them", e.message, field);
       btn.disabled = false;
-      label.textContent = "Add friend";
+      label.textContent = "Send request";
     }
   };
   onEnter(inp, () => btn.click());

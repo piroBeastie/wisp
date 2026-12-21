@@ -103,6 +103,16 @@ main{flex:1;overflow-y:auto;overscroll-behavior:contain;-webkit-overflow-scrolli
 .hint span{flex:1;color:var(--ink2)}
 .hint button{font-weight:600;color:var(--ink3)}
 .hint .go{color:var(--signal)}
+.sec{font-size:11px;letter-spacing:.08em;text-transform:uppercase;color:var(--ink3);padding:14px 22px 6px}
+.row.req{cursor:default}
+.row.req:active{background:none}
+.row.sent .n{color:var(--ink2)}
+.acc{height:38px;padding:0 18px;border-radius:99px;background:var(--signal);color:var(--on-signal);font-weight:600;font-size:14px;flex:none;transition:transform .3s var(--spring),opacity .2s}
+.dec{width:38px;height:38px;border-radius:50%;display:grid;place-items:center;color:var(--ink2);background:var(--raise);flex:none;transition:transform .3s var(--spring),opacity .2s}
+.dec svg{width:16px;height:16px}
+.acc:active,.dec:active{transform:scale(.92)}
+.acc:disabled,.dec:disabled,.cancel:disabled{opacity:.4}
+.cancel{font-size:14px;font-weight:600;color:var(--ink3);padding:10px 8px;flex:none}
 
 /* chat header */
 .chat-nav{gap:12px}
