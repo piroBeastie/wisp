@@ -457,13 +457,16 @@ async function onData(d) {
     setFriends(d.fs);
     if (d.rq) setReqs(d.rq, d.rs);
     updateStatus();
-    await addMsgs(d.ms);
+    S.restoring = !S.lastId; // nothing on this phone yet: this is the old history coming back
+    await addMsgs(d.ms, S.restoring);
     if (d.more) wsSend({ a: "y", i: S.lastId });
+    else S.restoring = false;
     flush();
   } else if (d.a === "m") await addMsgs([d.m]);
   else if (d.a === "b") {
-    await addMsgs(d.ms);
+    await addMsgs(d.ms, S.restoring);
     if (d.more) wsSend({ a: "y", i: S.lastId });
+    else S.restoring = false;
   } else if (d.a === "f") setFriends(d.fs);
   else if (d.a === "q") setReqs(d.rq, d.rs);
   else if (d.a === "o") setPresence(d.i, d.on, d.t);
@@ -545,7 +548,8 @@ function presenceText(el, f) {
   el.className = f.on ? "pst mono on" : "pst mono"; // styled by class: the id is removed while the screen slides away
 }
 
-async function addMsgs(list) {
+// restore = history downloaded after logging in again: it's old, so none of it counts as unread.
+async function addMsgs(list, restore = false) {
   if (!list?.length) return;
   for (const m of list) {
     m.p = m.f === S.me.id ? m.o : m.f;
@@ -554,7 +558,9 @@ async function addMsgs(list) {
     if (old?.s) dropPending(m.c);
     if (m.i > S.lastId) S.lastId = m.i;
     if (!old) {
-      if (m.f !== S.me.id && (S.peer !== m.p || document.hidden)) S.unread[m.p] = (S.unread[m.p] || 0) + 1;
+      // A reply from me means I've seen everything before it in that chat.
+      if (m.f === S.me.id) S.unread[m.p] = 0;
+      else if (!restore && (S.peer !== m.p || document.hidden)) S.unread[m.p] = (S.unread[m.p] || 0) + 1;
       if (!S.last[m.p] || S.last[m.p].t <= m.t) S.last[m.p] = { t: m.t, b: preview(m), f: m.f };
     }
     if (S.peer === m.p) renderMsg(m);
@@ -857,7 +863,7 @@ function listBody(stagger) {
       h("div", { class: "t" },
         h("div", { class: "n" }, h("span", {}, f.n), l ? h("time", { class: "mono" }, fmtShort(l.t)) : ""),
         h("div", { class: "p" },
-          h("span", {}, l ? [l.f === S.me.id ? h("em", {}, "You  ") : "", l.b] : h("em", {}, "Say hi")),
+          h("span", {}, l ? [l.f === S.me.id ? h("em", {}, "You: ") : "", l.b] : h("em", {}, "Say hi")),
           u ? h("b", { class: "badge" }, u) : "")),
       cam);
     onEnter(row, () => openChat(f.id));
