@@ -1014,30 +1014,32 @@ async function openChat(pid, push = true, anim = "push", kb = false) {
   list.addEventListener("touchstart", (e) => (ty = list.scrollTop <= 0 ? e.touches[0].clientY : null), { passive: true });
   list.addEventListener("touchmove", (e) => ty != null && e.touches[0].clientY - ty > 40 && ((ty = null), more()), { passive: true });
   list.addEventListener("wheel", (e) => e.deltaY < 0 && list.scrollTop <= 0 && more(), { passive: true });
-  // The keyboard opening or closing changes the page height in one step. Glide the message bar and the
-  // messages to their new place instead, so they ride up (and down) with the keyboard, like Snapchat.
-  let barTop = null;
+  // Keyboard going down: everything on screen stays exactly where it is (the freed space becomes empty
+  // room at the bottom), and only the message bar slides down. Keyboard coming up: it takes that room back
+  // first, so again nothing moves; the bar slides up.
+  let barTop = null, lastH = null, keepTop = 0;
+  list.addEventListener("scroll", () => (keepTop = list.scrollTop), { passive: true });
   if (window.ResizeObserver)
     new ResizeObserver(() => {
-      if (pinned) list._fit?.(), (list.scrollTop = list.scrollHeight);
+      const H = list.clientHeight, grow = lastH == null ? 0 : H - lastH, tail = list._tail;
+      lastH = H;
+      if (grow > 0 && tail?.isConnected) (tail.style.height = tail.offsetHeight + grow + "px"), (list.scrollTop = keepTop);
+      else if (grow < 0) {
+        if (tail?.isConnected) tail.style.height = Math.max(0, tail.offsetHeight + grow) + "px";
+        if (pinned) list._fit?.(), (list.scrollTop = list.scrollHeight);
+      } else if (pinned) list._fit?.(), (list.scrollTop = list.scrollHeight);
       if (!bar.isConnected) return;
       // Where the bar sits in the layout (offsetTop ignores any glide in progress).
       const top = bar.offsetTop, d = barTop == null ? 0 : barTop - top;
       barTop = top;
       if (!d || calm.matches) return;
-      const gliding = (el) => el.getAnimations().some((x) => x.id === "kb");
-      // (a few px = the message box growing a line: no glide). Keyboard opening: only the bar moves, the
-      // messages and dates stay still. Closing: everything glides back down together.
-      if (Math.abs(d) <= 40 && !gliding(bar)) return;
-      for (const el of d > 0 && !gliding(list) ? [bar] : [bar, list]) {
-        // The keyboard often moves in a few quick steps: carry on from where things are on screen right
-        // now, so the steps blend into one smooth movement instead of jerking back each time.
-        const run = el.getAnimations().filter((x) => x.id === "kb");
-        const now = run.length ? new DOMMatrix(getComputedStyle(el).transform).m42 : 0;
-        run.forEach((x) => x.cancel());
-        if (Math.abs(d + now) < 1) continue;
-        el.animate([{ transform: `translateY(${d + now}px)` }, { transform: "none" }], { duration: 300, easing: "cubic-bezier(.2,.8,.2,1)" }).id = "kb";
-      }
+      const run = bar.getAnimations().filter((x) => x.id === "kb");
+      if (Math.abs(d) <= 40 && !run.length) return; // the message box growing a line: no glide
+      // The keyboard often moves in a few quick steps: carry on from where the bar is on screen right now.
+      const now = run.length ? new DOMMatrix(getComputedStyle(bar).transform).m42 : 0;
+      run.forEach((x) => x.cancel());
+      if (Math.abs(d + now) >= 1)
+        bar.animate([{ transform: `translateY(${d + now}px)` }, { transform: "none" }], { duration: 300, easing: "cubic-bezier(.2,.8,.2,1)" }).id = "kb";
     }).observe(list);
   // Snapchat-style: open on what's new only: their messages I haven't read, and mine they haven't read
   // (plus anything still sending). Everything else appears when you slide up.
@@ -1097,7 +1099,8 @@ function renderAll(list, ms, n, all) {
   const src = all || ms;
   list.replaceChildren();
   list._more = list._fit = null;
-  if (!src.length) return list.append(chatEmpty());
+  const tail = (list._tail = h("div", { class: "tail", "aria-hidden": "true" }));
+  if (!src.length) return list.append(chatEmpty(), tail);
   const newFrom = all ? (ms.length ? src.indexOf(ms[0]) : src.length) : Math.max(0, src.length - n);
   let start = Math.max(0, newFrom - AHEAD);
   const add = (from, to, into) => {
@@ -1113,6 +1116,7 @@ function renderAll(list, ms, n, all) {
   const gap = h("div", { class: "seen-gap", "aria-hidden": "true" });
   if (all && newFrom > 0) list.append(gap);
   add(newFrom, src.length, list);
+  list.append(tail);
   regroup(list);
   list._fit = () => {
     if (!gap.isConnected) return;
@@ -1168,11 +1172,14 @@ function renderMsg(m) {
   const b = bubble(m);
   b.classList.add("new");
   const firstPending = m.s ? null : list.querySelector(".msg.pending");
-  const before = firstPending || null;
+  const before = firstPending || (list._tail?.isConnected ? list._tail : null);
+  const h0 = list.scrollHeight;
   const lastDay = [...list.querySelectorAll(".day")].pop();
   if (!lastDay || lastDay.dataset.day !== dayKey(m.t)) list.insertBefore(dayEl(m.t), before);
   list.insertBefore(b, before);
   regroup(list);
+  const t = list._tail;
+  if (t?.isConnected && t.offsetHeight) t.style.height = Math.max(0, t.offsetHeight - (list.scrollHeight - h0)) + "px";
   if (near || m.f === S.me.id) list.scrollTo({ top: list.scrollHeight, behavior: "smooth" });
 }
 
