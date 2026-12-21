@@ -120,6 +120,8 @@ const S = {
   me: LS.get("me"), // {id, name}
   friends: LS.get("friends", {}), // id -> {n, on, seen}
   rq: LS.get("rq", []), // friend requests to me: [[id, name, ts]]
+  seen: LS.get("seen", {}), // friend id -> how far I've read their messages (message id)
+  seenBy: LS.get("seenBy", {}), // friend id -> how far they've read mine
   rs: LS.get("rs", []), // requests I sent, waiting for an answer: [[id, name]]
   lastId: LS.get("lastId", 0),
   last: LS.get("last", {}), // friend id -> {t, b, f}
@@ -457,6 +459,15 @@ async function onData(d) {
     setFriends(d.fs);
     if (d.rq) setReqs(d.rq, d.rs);
     updateStatus();
+    if (d.sm) {
+      const server = Object.fromEntries(d.sm);
+      for (const [f, i] of d.sm) if (i > (S.seen[f] || 0)) S.seen[f] = i;
+      for (const [f, i] of Object.entries(S.seen)) if (i > (server[f] || 0)) wsSend({ a: "k", p: +f, i }); // read while offline
+      for (const [f, i] of d.sb || []) S.seenBy[f] = Math.max(S.seenBy[f] || 0, i);
+      LS.set("seen", S.seen);
+      LS.set("seenBy", S.seenBy);
+      refreshStamps();
+    }
     S.restoring = !S.lastId; // nothing on this phone yet: this is the old history coming back
     await addMsgs(d.ms, S.restoring);
     if (d.more) wsSend({ a: "y", i: S.lastId });
@@ -469,6 +480,18 @@ async function onData(d) {
     else S.restoring = false;
   } else if (d.a === "f") setFriends(d.fs);
   else if (d.a === "q") setReqs(d.rq, d.rs);
+  else if (d.a === "k") {
+    if (d.r === S.me.id) {
+      // I read this chat on another phone
+      if (d.i > (S.seen[d.f] || 0)) (S.seen[d.f] = d.i), LS.set("seen", S.seen);
+      if (S.unread[d.f]) (S.unread[d.f] = 0), LS.set("unread", S.unread), refreshList();
+    } else if (d.f === S.me.id) {
+      // they read my messages
+      S.seenBy[d.r] = Math.max(S.seenBy[d.r] || 0, d.i);
+      LS.set("seenBy", S.seenBy);
+      if (S.peer === d.r) refreshStamps();
+    }
+  }
   else if (d.a === "o") setPresence(d.i, d.on, d.t);
   else if (d.a === "r") {
     // Sending too fast: the server asks to wait, then the queued message goes again.
@@ -560,7 +583,8 @@ async function addMsgs(list, restore = false) {
     if (!old) {
       // A reply from me means I've seen everything before it in that chat.
       if (m.f === S.me.id) S.unread[m.p] = 0;
-      else if (!restore && (S.peer !== m.p || document.hidden)) S.unread[m.p] = (S.unread[m.p] || 0) + 1;
+      else if (restore ? m.i > (S.seen[m.p] ?? Infinity) : S.peer !== m.p || document.hidden) S.unread[m.p] = (S.unread[m.p] || 0) + 1;
+      if (m.f !== S.me.id && S.peer === m.p && !document.hidden) markRead(m.p, m.i); // arrived while reading
       if (!S.last[m.p] || S.last[m.p].t <= m.t) S.last[m.p] = { t: m.t, b: preview(m), f: m.f };
     }
     if (S.peer === m.p) renderMsg(m);
@@ -569,6 +593,32 @@ async function addMsgs(list, restore = false) {
   LS.set("unread", S.unread);
   LS.set("last", S.last);
   refreshList();
+}
+
+// "Read up to here", sent once per moment (a burst of messages = one tiny update).
+const readOut = {};
+let readT;
+function markRead(pid, id) {
+  if (!(id > (S.seen[pid] || 0))) return;
+  S.seen[pid] = id;
+  LS.set("seen", S.seen);
+  readOut[pid] = id;
+  clearTimeout(readT);
+  readT = setTimeout(() => {
+    for (const [p, i] of Object.entries(readOut)) if (wsSend({ a: "k", p: +p, i })) delete readOut[p];
+    // (not sent while offline or resting: the next sync sends it)
+  }, 1200);
+}
+const theirLast = (ms, pid) => ms.reduce((x, m) => (m.f === pid && m.i > x ? m.i : x), 0);
+// "Seen" under my messages the other person has read.
+function refreshStamps() {
+  const list = $("#msgs");
+  if (!list || S.peer == null) return;
+  const upto = S.seenBy[S.peer] || 0;
+  for (const el of list.querySelectorAll(".msg.me")) {
+    const st = el.querySelector(".stamp");
+    if (+el.dataset.i && +el.dataset.i <= upto && st && !st.textContent.includes("Seen")) st.append(" · Seen");
+  }
 }
 
 function dropPending(c) {
@@ -897,6 +947,7 @@ async function openChat(pid, push = true, anim = "push", kb = false) {
   const ms = (await chatMsgs(pid)).sort(order);
   if (S.peer !== pid) return;
   revokeAll();
+  const unreadN = S.unread[pid] || 0;
   if (S.unread[pid]) (S.unread[pid] = 0), LS.set("unread", S.unread);
 
   const list = h("main", { class: "msgs", id: "msgs", "data-p": pid });
@@ -958,7 +1009,14 @@ async function openChat(pid, push = true, anim = "push", kb = false) {
       if (Math.abs(d) > 40 && !calm.matches)
         for (const el of d > 0 ? [bar] : [bar, list]) el.animate([{ transform: `translateY(${d}px)` }, { transform: "none" }], { duration: 300, easing: "cubic-bezier(.2,.8,.2,1)" });
     }).observe(list);
-  renderAll(list, ms, SHOW);
+  // Snapchat-style: open on what's new only: their messages I haven't read, and mine they haven't read
+  // (plus anything still sending). Everything else is one tap away ("Earlier messages").
+  const theirs = ms.filter((m) => m.f === pid);
+  const readTheirs = S.seen[pid] ?? (unreadN ? theirs[theirs.length - unreadN - 1]?.i || 0 : theirLast(ms, pid));
+  const readMine = S.seenBy[pid] ?? Infinity; // not known yet: treat as read
+  const fresh = ms.filter((m) => (m.f === S.me.id ? m.s || !m.i || m.i > readMine : m.i > readTheirs));
+  renderAll(list, fresh, SHOW, ms);
+  markRead(pid, theirLast(ms, pid));
   screen(anim,
     nav,
     list,
@@ -999,11 +1057,15 @@ function chatEmpty() {
     h("p", { class: "mono" }, "Text ≈ 0.3 KB · Photo ≈ 40 KB"));
 }
 
-function renderAll(list, ms, n) {
+// all = the whole chat, when only the new part is shown (Snapchat-style): it sits behind "Earlier messages".
+function renderAll(list, ms, n, all) {
   const fromEnd = list.scrollHeight - list.scrollTop;
   list.replaceChildren();
-  if (!ms.length) return list.append(chatEmpty());
-  if (ms.length > n) list.append(h("button", { class: "earlier", onclick: () => renderAll(list, ms, n + SHOW) }, "Show earlier"));
+  const hidden = all && all.length > ms.length;
+  const more = () => h("button", { class: "earlier", onclick: () => renderAll(list, all, SHOW) }, "Earlier messages");
+  if (!ms.length) return list.append(hidden ? more() : chatEmpty());
+  if (ms.length > n) list.append(h("button", { class: "earlier", onclick: () => renderAll(list, ms, n + SHOW, all) }, "Show earlier"));
+  else if (hidden) list.append(more());
   let day = "";
   for (const m of ms.slice(-n)) {
     if (dayKey(m.t) !== day) list.append(dayEl(m.t)), (day = dayKey(m.t));
@@ -1034,6 +1096,7 @@ function renderMsg(m) {
   if (el) {
     // Already on screen (our own message being confirmed): update its status line.
     el.classList.toggle("pending", !!m.s);
+    if (m.i) el.dataset.i = m.i;
     el.querySelector(".stamp").replaceWith(stampEl(m));
     if (!m.s) el.querySelector(".pill.up")?.remove(); // upload badge
     return;
@@ -1051,11 +1114,12 @@ function renderMsg(m) {
   if (near || m.f === S.me.id) list.scrollTo({ top: list.scrollHeight, behavior: "smooth" });
 }
 
-const stampEl = (m) => h("div", { class: "stamp mono" }, clock(m.t), m.f === S.me.id && m.s ? " · Sending" : "");
+const stampEl = (m) =>
+  h("div", { class: "stamp mono" }, clock(m.t), m.f === S.me.id ? (m.s ? " · Sending" : m.i && m.i <= (S.seenBy[m.p] || 0) ? " · Seen" : "") : "");
 
 function bubble(m) {
   const mine = m.f === S.me.id;
-  return h("div", { class: `msg ${mine ? "me" : "them"}${m.s ? " pending" : ""}`, id: "m-" + m.c, "data-f": m.f, "data-t": m.t },
+  return h("div", { class: `msg ${mine ? "me" : "them"}${m.s ? " pending" : ""}`, id: "m-" + m.c, "data-f": m.f, "data-t": m.t, "data-i": m.i || "" },
     h("div", { class: `b${m.k !== "t" ? " media-b" : ""}` }, m.k === "t" ? m.b : mediaEl(m)),
     stampEl(m));
 }
@@ -1941,6 +2005,7 @@ document.addEventListener("visibilitychange", () => {
   } else {
     clearTimeout(hideT);
     if (S.peer != null && S.unread[S.peer]) (S.unread[S.peer] = 0), LS.set("unread", S.unread);
+    if (S.peer != null) chatMsgs(S.peer).then((ms) => S.peer != null && markRead(S.peer, theirLast(ms, S.peer)));
     backoff = 1000;
     if (S.ws?.readyState === 1) wsSend("p", true); // a quick check (~0.2 KB): the old connection may have died while away
     if (!S.set.ultra || Date.now() - lastRx > 60_000) connect(); // Ultra saver: not for a quick app switch

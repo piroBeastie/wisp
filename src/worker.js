@@ -15,6 +15,7 @@ const LIMITS = {
   upBytes: [500e6, 864e5], // upload bytes per user per day
   msg: [60, 60e3], // messages per user per minute
   sync: [30, 60e3], // history requests per user per minute
+  read: [120, 60e3], // "read up to here" updates per user per minute
 };
 const MAX_OPEN_UPLOADS = 8; // unfinished uploads per user
 const MAX_SENT_REQUESTS = 50; // friend requests waiting for an answer, per user
@@ -83,6 +84,9 @@ export class Hub extends DurableObject {
       -- Friend requests. hid = 1: declined (hidden from the person asked; the sender still sees "Requested").
       CREATE TABLE IF NOT EXISTS requests (frm INTEGER, too INTEGER, ts INTEGER, hid INTEGER DEFAULT 0, PRIMARY KEY (frm, too));
       CREATE INDEX IF NOT EXISTS requests_too ON requests (too);
+      -- Read positions: rd has read frm's messages up to message id upto.
+      CREATE TABLE IF NOT EXISTS reads (rd INTEGER, frm INTEGER, upto INTEGER, PRIMARY KEY (rd, frm));
+      CREATE INDEX IF NOT EXISTS reads_frm ON reads (frm);
       CREATE INDEX IF NOT EXISTS msgs_m ON msgs (m);
     `);
     this.mem = new Map(); // fast per-minute counters for chat messages (no disk write per message)
@@ -163,6 +167,13 @@ export class Hub extends DurableObject {
     this.sendTo([a], { a: "f", fs: this.friends(a) });
     this.sendTo([b], { a: "f", fs: this.friends(b) });
     this.pushReqs([a, b]);
+  }
+  // sm: how far I've read each friend's messages. sb: how far each friend has read mine.
+  seenLists(uid) {
+    return {
+      sm: this.sql.exec("SELECT frm, upto FROM reads WHERE rd = ?", uid).toArray().map((r) => [r.frm, r.upto]),
+      sb: this.sql.exec("SELECT rd, upto FROM reads WHERE frm = ?", uid).toArray().map((r) => [r.rd, r.upto]),
+    };
   }
   isFriend(a, b) {
     return this.sql.exec("SELECT 1 FROM friends WHERE a = ? AND b = ?", a, b).toArray().length > 0;
@@ -415,7 +426,7 @@ export class Hub extends DurableObject {
     server.serializeAttachment({ u: user.id, q: quiet ? 1 : 0 });
     this.sql.exec("UPDATE users SET lean = ? WHERE id = ?", quiet ? 1 : 0, user.id);
     server.send(
-      JSON.stringify({ a: "h", me: user.id, fs: this.friends(user.id), ...this.reqs(user.id), ...this.since(user.id, +url.searchParams.get("a") || 0, quiet) }),
+      JSON.stringify({ a: "h", me: user.id, fs: this.friends(user.id), ...this.reqs(user.id), ...this.seenLists(user.id), ...this.since(user.id, +url.searchParams.get("a") || 0, quiet) }),
     );
     if (!wasOnline && !quiet) this.sendTo(this.friendIds(user.id), { a: "o", i: user.id, on: 1 }, null);
     return new Response(null, { status: 101, webSocket: client, headers });
@@ -438,9 +449,10 @@ export class Hub extends DurableObject {
       return;
     }
     // Over the limit: tell the app to wait and resend (it keeps the message queued).
-    const slow = d.a === "s" ? this.allow("s" + u, LIMITS.msg) : d.a === "y" ? this.allow("y" + u, LIMITS.sync) : 0;
+    const slow = d.a === "s" ? this.allow("s" + u, LIMITS.msg) : d.a === "y" ? this.allow("y" + u, LIMITS.sync) : d.a === "k" ? this.allow("k" + u, LIMITS.read) : 0;
     if (slow) return ws.send(JSON.stringify({ a: "r", c: d.c, w: slow }));
     if (d.a === "s") await this.send(u, d, ws);
+    else if (d.a === "k") this.markRead(u, +d.p, +d.i, ws);
     else if (d.a === "y") ws.send(JSON.stringify({ a: "b", ...this.since(u, +d.i || 0, att.q) }));
   }
 
@@ -459,6 +471,24 @@ export class Hub extends DurableObject {
     const t = Date.now();
     this.sql.exec("UPDATE users SET seen = ? WHERE id = ?", t, u);
     if (!q) this.sendTo(this.friendIds(u), { a: "o", i: u, on: 0, t }, null);
+  }
+
+  // u has read friend p's messages up to message id i: remember it, and tell p (and u's other phones).
+  // Ultra saver phones aren't told live; they get it with the next sync.
+  markRead(u, p, i, from) {
+    if (!(i > 0) || !this.isFriend(u, p)) return;
+    this.sql.exec(
+      "INSERT INTO reads (rd, frm, upto) VALUES (?, ?, ?) ON CONFLICT (rd, frm) DO UPDATE SET upto = MAX(upto, excluded.upto)",
+      u, p, i,
+    );
+    const upto = this.sql.exec("SELECT upto FROM reads WHERE rd = ? AND frm = ?", u, p).one().upto;
+    const out = { a: "k", r: u, f: p, i: upto };
+    this.sendTo([p], out, null);
+    for (const w of this.ctx.getWebSockets(String(u)))
+      if (w !== from && !w.deserializeAttachment()?.q)
+        try {
+          w.send(JSON.stringify(out));
+        } catch {}
   }
 
   async send(u, d, ws) {
