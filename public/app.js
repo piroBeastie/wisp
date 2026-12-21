@@ -610,15 +610,18 @@ function markRead(pid, id) {
   }, 1200);
 }
 const theirLast = (ms, pid) => ms.reduce((x, m) => (m.f === pid && m.i > x ? m.i : x), 0);
-// "Seen" under my messages the other person has read.
+// "Seen" under the last of my messages the other person has read (just one, like Snapchat's "Opened").
 function refreshStamps() {
   const list = $("#msgs");
   if (!list || S.peer == null) return;
   const upto = S.seenBy[S.peer] || 0;
+  let last = null;
   for (const el of list.querySelectorAll(".msg.me")) {
-    const st = el.querySelector(".stamp");
-    if (+el.dataset.i && +el.dataset.i <= upto && st && !st.textContent.includes("Seen")) st.append(" · Seen");
+    el.classList.remove("seen");
+    el.querySelector(".seen-t")?.remove();
+    if (+el.dataset.i && +el.dataset.i <= upto) last = el;
   }
+  if (last) last.classList.add("seen"), last.querySelector(".stamp")?.append(h("span", { class: "seen-t" }, " · Seen"));
 }
 
 function dropPending(c) {
@@ -1051,6 +1054,7 @@ async function openChat(pid, push = true, anim = "push", kb = false) {
   };
   addEventListener("resize", onKb);
   setTimeout(unpad, 1500); // no keyboard came (e.g. a hardware keyboard): give the space back
+  refreshStamps();
   list._fit?.(); // what's read sits just above the screen
   list.scrollTop = list.scrollHeight;
   late.splice(0).forEach(renderMsg);
@@ -1112,6 +1116,7 @@ function renderAll(list, ms, n, all) {
     if (first?.classList.contains("day") && first.dataset.day === d) first.remove();
     list.prepend(frag);
     regroup(list);
+    refreshStamps();
     // The browser normally keeps your place by itself (and a fling keeps going); if not, put it back.
     if (Math.abs(list.scrollHeight - list.scrollTop - fromEnd) > 2) list.scrollTop = list.scrollHeight - fromEnd;
     start = from;
@@ -1143,6 +1148,7 @@ function renderMsg(m) {
     el.classList.toggle("pending", !!m.s);
     if (m.i) el.dataset.i = m.i;
     el.querySelector(".stamp").replaceWith(stampEl(m));
+    refreshStamps();
     if (!m.s) el.querySelector(".pill.up")?.remove(); // upload badge
     return;
   }
@@ -1159,8 +1165,7 @@ function renderMsg(m) {
   if (near || m.f === S.me.id) list.scrollTo({ top: list.scrollHeight, behavior: "smooth" });
 }
 
-const stampEl = (m) =>
-  h("div", { class: "stamp mono" }, clock(m.t), m.f === S.me.id ? (m.s ? " · Sending" : m.i && m.i <= (S.seenBy[m.p] || 0) ? " · Seen" : "") : "");
+const stampEl = (m) => h("div", { class: "stamp mono" }, clock(m.t), m.f === S.me.id && m.s ? " · Sending" : "");
 
 function bubble(m) {
   const mine = m.f === S.me.id;
