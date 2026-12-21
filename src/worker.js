@@ -90,6 +90,10 @@ export class Hub extends DurableObject {
     try {
       this.sql.exec("ALTER TABLE media ADD COLUMN done INTEGER DEFAULT 1");
     } catch {}
+    // lean = Ultra saver is on: full message text in notifications, no online/offline broadcasts.
+    try {
+      this.sql.exec("ALTER TABLE users ADD COLUMN lean INTEGER DEFAULT 0");
+    } catch {}
     // Keep-alive pings are answered without waking the object up.
     ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair("p", "o"));
   }
@@ -409,10 +413,11 @@ export class Hub extends DurableObject {
     const quiet = url.searchParams.get("q") === "1"; // Ultra saver
     this.ctx.acceptWebSocket(server, [String(user.id)]);
     server.serializeAttachment({ u: user.id, q: quiet ? 1 : 0 });
+    this.sql.exec("UPDATE users SET lean = ? WHERE id = ?", quiet ? 1 : 0, user.id);
     server.send(
       JSON.stringify({ a: "h", me: user.id, fs: this.friends(user.id), ...this.reqs(user.id), ...this.since(user.id, +url.searchParams.get("a") || 0, quiet) }),
     );
-    if (!wasOnline) this.sendTo(this.friendIds(user.id), { a: "o", i: user.id, on: 1 }, null);
+    if (!wasOnline && !quiet) this.sendTo(this.friendIds(user.id), { a: "o", i: user.id, on: 1 }, null);
     return new Response(null, { status: 101, webSocket: client, headers });
   }
 
@@ -428,6 +433,7 @@ export class Hub extends DurableObject {
     // Ultra saver switched on/off: no reconnect needed. Switching off sends fresh online status once.
     if (d.a === "z") {
       ws.serializeAttachment({ ...att, q: d.q ? 1 : 0 });
+      this.sql.exec("UPDATE users SET lean = ? WHERE id = ?", d.q ? 1 : 0, u);
       if (!d.q) ws.send(JSON.stringify({ a: "f", fs: this.friends(u) }));
       return;
     }
@@ -448,11 +454,11 @@ export class Hub extends DurableObject {
     this.wentAway(ws);
   }
   wentAway(ws) {
-    const { u } = ws.deserializeAttachment() || {};
+    const { u, q } = ws.deserializeAttachment() || {};
     if (!u || this.online(u)) return;
     const t = Date.now();
     this.sql.exec("UPDATE users SET seen = ? WHERE id = ?", t, u);
-    this.sendTo(this.friendIds(u), { a: "o", i: u, on: 0, t }, null);
+    if (!q) this.sendTo(this.friendIds(u), { a: "o", i: u, on: 0, t }, null);
   }
 
   async send(u, d, ws) {
@@ -493,10 +499,11 @@ export class Hub extends DurableObject {
 
   // A message (m), or a friend request (m = null, with its text).
   async notify(to, from, m, text) {
-    const row = this.sql.exec("SELECT sub FROM users WHERE id = ?", to).toArray()[0];
+    const row = this.sql.exec("SELECT sub, lean FROM users WHERE id = ?", to).toArray()[0];
     if (!row?.sub || !this.env.VAPID_JWK) return;
     const name = this.sql.exec("SELECT name FROM users WHERE id = ?", from).one().name;
-    const body = !m ? text : m.k === "t" ? m.b.slice(0, 100) : m.k === "i" ? "📷 Photo" : "🎥 Video";
+    // Ultra saver gets the whole text (readable without opening the app), within the push size limit.
+    const body = !m ? text : m.k === "t" ? (row.lean ? fitBytes(m.b, 2400) : m.b.slice(0, 100)) : m.k === "i" ? "📷 Photo" : "🎥 Video";
     const data = m ? { f: name, i: from, b: body } : { f: name, i: from, b: body, r: 1 };
     try {
       const r = await sendPush(JSON.parse(row.sub), JSON.stringify(data), this.env, (m ? "c" : "r") + from);
@@ -505,6 +512,17 @@ export class Hub extends DurableObject {
       console.log("push failed", e);
     }
   }
+}
+
+// Cut text to at most n bytes of UTF-8 without breaking a character.
+function fitBytes(t, n) {
+  if (te.encode(t).length <= n) return t;
+  let out = "";
+  for (const ch of t) {
+    if (te.encode(out + ch).length > n - 3) break;
+    out += ch;
+  }
+  return out + "…";
 }
 
 function toMsg(r, quiet) {

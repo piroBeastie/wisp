@@ -1,6 +1,6 @@
 // Service worker: keeps the app itself on the phone (no re-downloads) and shows Android notifications.
 // Bump VERSION whenever you change files in /public, so phones pick up the new app.
-const VERSION = "wisp-36";
+const VERSION = "wisp-38";
 const SHELL = ["/", "/app.js", "/manifest.webmanifest", "/icon.svg", "/icon-192.png"];
 
 self.addEventListener("install", (e) => {
@@ -48,6 +48,12 @@ self.addEventListener("push", (e) => {
   try {
     d = e.data.json();
   } catch {}
+  e.waitUntil(
+    (async () => {
+      // If the app is open but resting (Ultra saver), wake it to fetch the message.
+      for (const c of await self.clients.matchAll({ type: "window" })) c.postMessage({ wake: 1 });
+    })(),
+  );
   e.waitUntil(
     self.registration.showNotification(d.f || "New message", {
       body: d.b || "",

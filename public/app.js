@@ -3,12 +3,17 @@
 
 // ---------- settings ----------
 const DEF = { photo: "saver", video: "saver", autoPhoto: true, autoVideo: false, ultra: false }; // ultra: no online status, no photo previews
-const PHOTO = { saver: [1024, 0.55], better: [1600, 0.72] }; // [longest side px, quality] → measured ~25–60 KB / ~55–190 KB
+const PHOTO = { ultra: [800, 0.45], saver: [1024, 0.55], better: [1600, 0.72] }; // [longest side px, quality] → measured ~25–60 KB / ~55–190 KB
 const VIDEO = {
+  ultra: { side: 480, vbr: 200_000, abr: 24_000, fps: 20 }, // Ultra saver: about 1.1–1.7 MB per minute
   saver: { side: 640, vbr: 350_000, abr: 32_000, fps: 24 }, // measured 1.5–2.9 MB per minute
   better: { side: 960, vbr: 800_000, abr: 64_000, fps: 30 }, // measured 4–6.5 MB per minute
 };
 const MAX_VIDEO_SEC = 600;
+// Ultra saver: smallest photos/videos, and waits longer before giving up on a slow link (a retry costs data twice).
+const photoQ = () => PHOTO[S.set.ultra ? "ultra" : S.set.photo];
+const videoQ = () => VIDEO[S.set.ultra ? "ultra" : S.set.video];
+const patient = (ms) => (S.set.ultra ? ms * 2.5 : ms);
 const SHOW = 60; // messages rendered at once (older ones are one tap away)
 const MIMES = [
   "video/mp4;codecs=avc1.42E01E,mp4a.40.2",
@@ -202,16 +207,27 @@ function updateStatus() {
   const el = $("#status");
   if (!el) return;
   // Data use lives in Settings only. The top bar just says when you are not connected.
-  el.textContent = S.ready ? "" : navigator.onLine ? "Connecting…" : "Offline";
+  // Ultra saver, resting (no connection): tap to check for new messages.
+  const rest = S.set.ultra && !S.ws && navigator.onLine;
+  el.textContent = S.ready ? "" : rest ? "↻ Refresh" : navigator.onLine ? "Connecting…" : "Offline";
   el.hidden = S.ready;
+  el.classList.toggle("tap", rest);
+  el.onclick = rest ? () => ((backoff = 1000), connect(), updateStatus()) : null;
 }
+// Ultra saver: after 90 s with nothing sent or received, close the connection (no keep-alive pings).
+// New messages then arrive as notifications; the app reconnects when opened, when one arrives,
+// when you send, or when you tap Refresh.
+setInterval(() => {
+  if (!S.set.ultra || S.ws?.readyState !== 1 || S.pending.length) return;
+  if (Date.now() - Math.max(lastRx, lastTx) > 90_000) S.ws.close(1000);
+}, 10_000);
 
 // ---------- network ----------
 async function api(path, opts = {}) {
   const headers = { "Content-Type": "application/json" };
   if (S.token) headers.Authorization = "Bearer " + S.token;
   const ctl = new AbortController();
-  const t = setTimeout(() => ctl.abort(), 25_000); // a dead connection never hangs the app
+  const t = setTimeout(() => ctl.abort(), patient(25_000)); // a dead connection never hangs the app
   let r, text;
   try {
     r = await fetch(path, { ...opts, headers, signal: ctl.signal });
@@ -236,7 +252,7 @@ function putPiece(path, body, onp) {
   return new Promise((res, rej) => {
     const x = new XMLHttpRequest();
     let moved = Date.now();
-    const watch = setInterval(() => Date.now() - moved > 20_000 && x.abort(), 2000);
+    const watch = setInterval(() => Date.now() - moved > patient(20_000) && x.abort(), 2000);
     const done = (fn, v) => (clearInterval(watch), fn(v));
     x.open("PUT", path);
     x.setRequestHeader("Authorization", "Bearer " + S.token);
@@ -312,7 +328,7 @@ function fetchMedia(id, onp) {
     for (;;) {
       const ctl = new AbortController();
       let stall;
-      const arm = () => (clearTimeout(stall), (stall = setTimeout(() => ctl.abort(), 20_000)));
+      const arm = () => (clearTimeout(stall), (stall = setTimeout(() => ctl.abort(), patient(20_000))));
       let sinceSave = 0;
       try {
         arm();
@@ -358,13 +374,13 @@ function fetchMedia(id, onp) {
   return p;
 }
 
-let backoff = 1000, pingT, retryT, hideT, checkT, openT, lastRx = 0;
+let backoff = 1000, pingT, retryT, hideT, checkT, openT, lastRx = 0, lastTx = 0;
 // The server answers every message and ping within a moment. If nothing comes back for 12 s, the
 // connection is dead even though the phone thinks it's open (common when signal drops): replace it.
 function expectReply() {
   const sentAt = Date.now();
   clearTimeout(checkT);
-  checkT = setTimeout(() => S.ws && lastRx < sentAt && abandon(), 12_000);
+  checkT = setTimeout(() => S.ws && lastRx < sentAt && abandon(), patient(12_000));
 }
 function abandon() {
   const ws = S.ws;
@@ -385,19 +401,21 @@ function abandon() {
 function connect() {
   if (S.ws || !S.token || document.hidden) return;
   clearTimeout(retryT);
+  S.dozing = false;
   const proto = location.protocol === "https:" ? "wss" : "ws";
   // The login token goes in the protocol header, not the address (addresses end up in server logs).
   const ws = new WebSocket(`${proto}://${location.host}/ws?a=${S.lastId}${S.set.ultra ? "&q=1" : ""}`, ["wisp", S.token]);
   S.ws = ws;
   S.sent = new Set();
-  openT = setTimeout(() => S.ws === ws && ws.readyState !== 1 && ws.close(), 20_000); // never wait forever
+  openT = setTimeout(() => S.ws === ws && ws.readyState !== 1 && ws.close(), patient(20_000)); // never wait forever
   ws.onopen = () => {
     clearTimeout(openT);
     count(COST.connect); // secure connection setup (measured: ~2.4 KB resumed, ~5.7 KB first time)
     backoff = 1000;
     expectReply(); // the server greets us straight away
     // Keep-alive: only when nothing has come in for 50 s (any message or reply already proves the line works).
-    pingT = setInterval(() => Date.now() - lastRx > 50_000 && wsSend("p", true), 10_000);
+    // (Ultra saver sends none: the connection simply closes when quiet, see below.)
+    pingT = setInterval(() => !S.set.ultra && Date.now() - lastRx > 50_000 && wsSend("p", true), 10_000);
   };
   ws.onmessage = (e) => {
     lastRx = Date.now();
@@ -417,7 +435,9 @@ function connect() {
     S.ready = false;
     updateStatus();
     if (e.code === 4001) return logout();
-    if (!document.hidden) retryT = setTimeout(connect, backoff);
+    // Ultra saver doesn't redial by itself unless something is waiting to be sent.
+    if (S.set.ultra) S.dozing = true;
+    if (!document.hidden && (!S.set.ultra || S.pending.length)) retryT = setTimeout(connect, backoff);
     backoff = Math.min(backoff * 2, 30_000);
   };
 }
@@ -425,6 +445,7 @@ function wsSend(o, raw) {
   const s = raw ? o : JSON.stringify(o);
   if (S.ws?.readyState !== 1) return false;
   S.ws.send(s);
+  lastTx = Date.now();
   count(s.length + COST.frame);
   expectReply();
   return true;
@@ -556,7 +577,10 @@ async function flush() {
   flushing = true;
   try {
     for (const c of [...S.pending]) {
-      if (!S.ready || S.ws?.readyState !== 1) break;
+      if (!S.ready || S.ws?.readyState !== 1) {
+        connect(); // Ultra saver may be resting: wake up to send
+        break;
+      }
       if (S.sent.has(c)) continue;
       const m = await getMsg(c);
       if (!m || !m.s) {
@@ -575,7 +599,10 @@ async function flush() {
         await putMsg(m);
         await delBlob("L" + c);
       }
-      if (!wsSend({ a: "s", c, o: m.o, k: m.k, b: m.b, m: m.m, h: m.h, x: m.x })) break;
+      if (!wsSend({ a: "s", c, o: m.o, k: m.k, b: m.b, m: m.m, h: m.h, x: m.x })) {
+        connect();
+        break;
+      }
       S.sent.add(c);
     }
     retryIn = 3000;
@@ -742,7 +769,7 @@ function showLogin() {
         passF,
         msg,
         btn, swap),
-      h("div", { class: "fold" }, h("div", { class: "foot mono rise", style: "--d:640ms" }, h("span", {}, "App ≈ 45 KB once"), h("span", {}, "Photo ≈ 40 KB"), h("span", {}, "Text ≈ 0.3 KB"))))));
+      h("div", { class: "fold" }, h("div", { class: "foot mono rise", style: "--d:640ms" }, h("span", {}, "App ≈ 26 KB once"), h("span", {}, "Photo ≈ 40 KB"), h("span", {}, "Text ≈ 0.3 KB"))))));
   typingMode($(".login"), [name, pass]);
   // Tapping these while typing keeps the field focused, so the keyboard stays up (switch modes and keep typing).
   for (const b of [swap, eye, btn]) b.addEventListener("mousedown", (e) => e.preventDefault());
@@ -1129,7 +1156,7 @@ function mediaEl(m) {
     };
     btn.onclick = go;
     box.append(btn);
-    if (!slowNet() && ((m.k === "i" && S.set.autoPhoto) || (m.k === "v" && S.set.autoVideo))) go();
+    if (!slowNet() && !S.set.ultra && ((m.k === "i" && S.set.autoPhoto) || (m.k === "v" && S.set.autoVideo))) go(); // Ultra saver: tap to load
   });
   return box;
 }
@@ -1439,7 +1466,7 @@ function openCamera(pid) {
 
   const takePhoto = () => {
     if (!stream || shot || !live.videoWidth) return;
-    const [side, q] = PHOTO[S.set.photo];
+    const [side, q] = photoQ();
     const c = frame();
     const { w, h: hh } = fit(c.sw, c.sh, side);
     const cv = canvas(w, hh);
@@ -1462,7 +1489,7 @@ function openCamera(pid) {
       if (!closed) toast("Keep holding to record a video");
       return;
     }
-    const Q = VIDEO[S.set.video];
+    const Q = videoQ();
     const c = frame();
     const { w, h: hh } = fit(c.sw, c.sh, Q.side);
     const cv = canvas(w, hh), ctx = cv.getContext("2d");
@@ -1543,7 +1570,7 @@ function openCamera(pid) {
     }
     if (!file.type.startsWith("image/")) return toast("Only photos and videos can be sent");
     try {
-      const r = await compressImage(file, PHOTO[S.set.photo]);
+      const r = await compressImage(file, photoQ());
       if (closed) return;
       const img = h("img", { src: url(r.blob), alt: "Photo from gallery" });
       await img.decode().catch(() => {});
@@ -1679,7 +1706,7 @@ async function videoFlow(file, body, close, ctl) {
     return fill(body, h("p", { class: "err" }, "This video format can't be opened here."));
   }
   const d = v.duration;
-  const Q = VIDEO[S.set.video];
+  const Q = videoQ();
   if (!isFinite(d) || d <= 0) return fill(body, h("p", { class: "err" }, "Couldn't read this video's length."));
   if (d > MAX_VIDEO_SEC) return fill(body, h("p", { class: "err" }, "Videos can be up to 10 minutes."));
   const est = ((Q.vbr + Q.abr) / 8) * d;
@@ -1778,8 +1805,17 @@ async function enablePush() {
 
 function showSettings() {
   const u = usage();
-  const seg = (key, opts) => {
+  // iPhone-style segmented control, with a small note underneath that explains the choice.
+  // ultraNote: what Ultra saver uses instead (the control dims while it's on).
+  const segs = [];
+  const seg = (key, opts, ultraNote) => {
     const wrap = h("div", { class: "seg", role: "group" });
+    const note = h("p", { class: "note" });
+    const say = () => {
+      const on = opts.find(([v]) => v === S.set[key]) || opts[0];
+      note.textContent = S.set.ultra ? ultraNote : on[2];
+      wrap.classList.toggle("off", !!S.set.ultra);
+    };
     opts.forEach(([val, label], i) => {
       const b = h("button", { class: S.set[key] === val ? "on" : "" }, label);
       if (S.set[key] === val) wrap.style.setProperty("--i", i);
@@ -1788,10 +1824,13 @@ function showSettings() {
         LS.set("set", S.set);
         wrap.style.setProperty("--i", i);
         for (const x of wrap.children) x.classList.toggle("on", x === b);
+        say();
       };
       wrap.append(b);
     });
-    return wrap;
+    say();
+    segs.push(say);
+    return [wrap, note];
   };
   const tog = (key, label) => {
     const i = h("input", { type: "checkbox", class: "sw", "aria-label": label });
@@ -1803,18 +1842,22 @@ function showSettings() {
   const ultra = tog("ultra", "Ultra saver");
   ultra.querySelector("input").addEventListener("change", (e) => {
     wsSend({ a: "z", q: e.target.checked ? 1 : 0 }); // the server stops (or restarts) sending online status and previews
+    if (!e.target.checked && !S.ws) (backoff = 1000), connect();
+    registerSW();
+    updateStatus();
     refreshList();
+    segs.forEach((say) => say());
   });
   sheet("Settings", h("div", { class: "sheet-b" },
     h("div", { class: "stats" },
       h("div", { class: "stat hl" }, h("span", { class: "mono" }, "Today"), h("b", {}, fmtBytes(u.today))),
       h("div", { class: "stat" }, h("span", { class: "mono" }, "This month"), h("b", {}, fmtBytes(u.month)))),
     h("div", { class: "cells" }, ultra),
-    h("p", { class: "muted small", style: "margin-top:-6px" }, "Turns off online status, last seen and blurry photo previews. Saves a few KB a day."),
+    h("p", { class: "note" }, "Uses the least data possible. No online status or previews, smaller photos and videos that load when you tap them, and no connection while idle. New messages arrive as notifications."),
     h("div", { class: "sec mono" }, "Photo quality"),
-    seg("photo", [["saver", "Saver · ~40 KB"], ["better", "Better · ~120 KB"]]),
+    seg("photo", [["saver", "Saver", "About 40 KB per photo."], ["better", "Better", "About 120 KB per photo. Sharper, but uses 3 times the data."]], "Ultra saver is on, so photos use about 20 KB."),
     h("div", { class: "sec mono" }, "Video quality"),
-    seg("video", [["saver", "Saver · ≤3 MB/min"], ["better", "Better · ≤6.5 MB/min"]]),
+    seg("video", [["saver", "Saver", "Up to 3 MB per minute of video."], ["better", "Better", "Up to 6.5 MB per minute of video."]], "Ultra saver is on, so videos use up to 1.7 MB per minute."),
     h("div", { class: "sec mono" }, "Download automatically"),
     h("div", { class: "cells" }, tog("autoPhoto", "Photos"), tog("autoVideo", "Videos")),
     notif,
@@ -1863,12 +1906,12 @@ document.addEventListener("visibilitychange", () => {
     if (S.peer != null && S.unread[S.peer]) (S.unread[S.peer] = 0), LS.set("unread", S.unread);
     backoff = 1000;
     if (S.ws?.readyState === 1) wsSend("p", true); // a quick check (~0.2 KB): the old connection may have died while away
-    connect();
+    if (!S.set.ultra || Date.now() - lastRx > 60_000) connect(); // Ultra saver: not for a quick app switch
     flush();
   }
 });
 // Switching between Wi-Fi and mobile data kills the old connection: start a new one right away.
-addEventListener("online", () => (S.ws ? abandon() : ((backoff = 1000), connect()), updateStatus(), flush()));
+addEventListener("online", () => (S.ws ? abandon() : !S.set.ultra && ((backoff = 1000), connect()), updateStatus(), flush()));
 addEventListener("offline", updateStatus);
 // iPhone: the keyboard doesn't shrink the page, so inputs at the bottom get hidden behind it.
 // Size the app to the *visible* area instead (Android already does this).
@@ -1999,6 +2042,10 @@ addEventListener("popstate", (e) => {
   e.state?.c != null ? openChat(e.state.c, false, own ? "push" : "") : showList(own ? "pop" : "");
 });
 
+// Ultra saver checks for app updates at most once a day (normally on every open).
+function registerSW() {
+  navigator.serviceWorker?.register("/sw.js", { updateViaCache: S.set.ultra ? "all" : "imports" }).catch(() => {});
+}
 if ("serviceWorker" in navigator) {
   // When an update is installed, reload once so the phone runs the new version right away.
   const hadController = !!navigator.serviceWorker.controller;
@@ -2008,9 +2055,10 @@ if ("serviceWorker" in navigator) {
     reloaded = true;
     location.reload();
   });
-  navigator.serviceWorker.register("/sw.js").catch(() => {});
+  registerSW();
   navigator.serviceWorker.addEventListener("message", (e) => {
     if (e.data?.open != null && S.token) openChat(+e.data.open);
+    if ((e.data?.wake || e.data?.open != null) && S.token && !S.ws) (backoff = 1000), connect(); // fetch the new message
   });
 }
 
