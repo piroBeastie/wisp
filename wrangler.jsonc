@@ -1,11 +1,11 @@
 {
   "$schema": "node_modules/wrangler/config-schema.json",
   "name": "wisp",
-  "main": "src/worker.js",
+  "main": "src/server/worker.js",
   "compatibility_date": "2025-10-01",
-  // The app itself (HTML/JS/icons), shrunk from ./public into ./dist. Cached on the phone after the first visit.
+  // The app (built from src/client + public into ./dist). Cached on the phone after the first visit.
   "assets": { "directory": "./dist", "binding": "ASSETS" },
-  "build": { "command": "node scripts/build.mjs", "watch_dir": "public" },
+  "build": { "command": "node scripts/build.mjs", "watch_dir": ["src/client", "public"] },
   // One Durable Object holds everything: users, messages, photos, videos.
   "durable_objects": {
     "bindings": [{ "name": "HUB", "class_name": "Hub" }]

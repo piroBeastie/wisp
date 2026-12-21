@@ -1,5 +1,7 @@
 {
   "name": "wisp",
+  "version": "1.0.0",
+  "description": "Low-data messenger: texts, photos and videos that barely touch your data plan",
   "private": true,
   "type": "module",
   "scripts": {

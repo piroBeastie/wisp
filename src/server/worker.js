@@ -1,3 +1,6 @@
+// Wisp server: one Cloudflare Worker in front of one Durable Object ("Hub") that keeps everything in SQLite:
+// users, friends and requests, messages, read positions, media (in 1 MB chunks) and rate-limit counters.
+// Phones keep one WebSocket for messages; media goes over plain HTTP (resumable both ways).
 import { DurableObject } from "cloudflare:workers";
 import { sendPush, vapidPublicKey, b64u } from "./webpush.js";
 
@@ -188,11 +191,13 @@ export class Hub extends DurableObject {
     return out;
   }
   // Ultra saver phones get `quietData` instead (null = nothing at all, e.g. online/offline updates).
-  sendTo(ids, data, quietData) {
+  // `skip`: a socket that shouldn't get it (the phone the update came from).
+  sendTo(ids, data, quietData, skip) {
     const s = JSON.stringify(data);
     const q = quietData === undefined ? s : quietData && JSON.stringify(quietData);
     for (const id of new Set(ids))
       for (const ws of this.ctx.getWebSockets(String(id))) {
+        if (ws === skip) continue;
         const out = ws.deserializeAttachment()?.q ? q : s;
         if (!out) continue;
         try {
@@ -216,7 +221,6 @@ export class Hub extends DurableObject {
       if (p === "/api/friend" && req.method === "POST") return await this.addFriend(await readJson(req), user);
       if (p === "/api/friend/answer" && req.method === "POST") return this.answer(await readJson(req), user);
       if (p === "/api/friend/cancel" && req.method === "POST") return this.cancel(await readJson(req), user);
-      if (p === "/api/up" && req.method === "POST") return await this.upload(req, user);
       if (p === "/api/up/new" && req.method === "POST") return this.upNew(await readJson(req), user);
       const piece = p.match(/^\/api\/up\/([\w-]+)$/);
       if (piece && req.method === "PUT") return await this.upPiece(piece[1], +url.searchParams.get("at"), req, user);
@@ -275,8 +279,9 @@ export class Hub extends DurableObject {
     }
     const waiting = this.sql.exec("SELECT COUNT(*) AS n FROM requests WHERE frm = ?", user.id).one().n;
     if (waiting >= MAX_SENT_REQUESTS) return json({ e: "Too many requests waiting for an answer. Cancel some first." }, 429);
-    const fresh =
-      this.sql.exec("INSERT OR IGNORE INTO requests (frm, too, ts, hid) VALUES (?, ?, ?, 0)", user.id, f.id, Date.now()).rowsWritten > 0;
+    // (Checked explicitly: SQLite counts an ignored duplicate as a written row.)
+    const fresh = !this.sql.exec("SELECT 1 FROM requests WHERE frm = ? AND too = ?", user.id, f.id).toArray().length;
+    if (fresh) this.sql.exec("INSERT INTO requests (frm, too, ts, hid) VALUES (?, ?, ?, 0)", user.id, f.id, Date.now());
     this.pushReqs(fresh ? [user.id, f.id] : [user.id]);
     // A notification at most once a day per person (cancel + re-send can't be used to spam).
     if (fresh && !this.online(f.id) && this.hit(`rqn:${user.id}:${f.id}`, [1, 864e5]))
@@ -312,24 +317,6 @@ export class Hub extends DurableObject {
     if (sub && !value) return json({ e: "This browser's notification service isn't supported" }, 400);
     this.sql.exec("UPDATE users SET sub = ? WHERE id = ?", value, user.id);
     return json({ ok: true });
-  }
-
-  async upload(req, user) {
-    const type = (req.headers.get("Content-Type") || "").split(";")[0];
-    if (!MEDIA_TYPES.test(type)) return json({ e: "Only photos and videos" }, 415);
-    if (+req.headers.get("Content-Length") > MAX_UPLOAD) return json({ e: "File is too large" }, 413);
-    const buf = new Uint8Array(await req.arrayBuffer());
-    if (!buf.length || buf.length > MAX_UPLOAD) return json({ e: "File is empty or too large" }, 413);
-    if (!this.hit("up:" + user.id, LIMITS.upBytes, buf.length)) return json({ e: "Daily upload limit reached (500 MB). Try again tomorrow." }, 429);
-
-    const id = randomId(12);
-    for (let i = 0, n = 0; i < buf.length; i += CHUNK, n++) {
-      this.sql.exec("INSERT INTO chunks (id, i, data) VALUES (?, ?, ?)", id, n, buf.subarray(i, i + CHUNK));
-    }
-    this.sql.exec("INSERT INTO media (id, owner, type, size, ts) VALUES (?, ?, ?, ?, ?)", id, user.id, type, buf.length, Date.now());
-
-    this.tidy();
-    return json({ id });
   }
 
   // Delete media older than 30 days, and unfinished uploads older than 2 days.
@@ -423,7 +410,8 @@ export class Hub extends DurableObject {
     const wasOnline = this.online(user.id);
     const quiet = url.searchParams.get("q") === "1"; // Ultra saver
     this.ctx.acceptWebSocket(server, [String(user.id)]);
-    server.serializeAttachment({ u: user.id, q: quiet ? 1 : 0 });
+    // v: the app's protocol version (2+: a sent message is confirmed with a short ack, not echoed back).
+    server.serializeAttachment({ u: user.id, q: quiet ? 1 : 0, v: +url.searchParams.get("v") || 1 });
     this.sql.exec("UPDATE users SET lean = ? WHERE id = ?", quiet ? 1 : 0, user.id);
     server.send(
       JSON.stringify({ a: "h", me: user.id, fs: this.friends(user.id), ...this.reqs(user.id), ...this.seenLists(user.id), ...this.since(user.id, +url.searchParams.get("a") || 0, quiet) }),
@@ -482,13 +470,7 @@ export class Hub extends DurableObject {
       u, p, i,
     );
     const upto = this.sql.exec("SELECT upto FROM reads WHERE rd = ? AND frm = ?", u, p).one().upto;
-    const out = { a: "k", r: u, f: p, i: upto };
-    this.sendTo([p], out, null);
-    for (const w of this.ctx.getWebSockets(String(u)))
-      if (w !== from && !w.deserializeAttachment()?.q)
-        try {
-          w.send(JSON.stringify(out));
-        } catch {}
+    this.sendTo([u, p], { a: "k", r: u, f: p, i: upto }, null, from);
   }
 
   async send(u, d, ws) {
@@ -514,16 +496,18 @@ export class Hub extends DurableObject {
       x = JSON.stringify(o);
     }
 
-    const fresh =
-      this.sql.exec(
-        "INSERT OR IGNORE INTO msgs (frm, too, c, ts, k, b, m, h, x) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        u, to, c, Date.now(), k, b, m, thumb, x,
-      ).rowsWritten > 0;
+    // A resend (after a dropout) of a message the server already has: confirm it again, deliver nothing.
+    // (Checked explicitly: SQLite counts an ignored duplicate as a written row.)
+    const fresh = !this.sql.exec("SELECT 1 FROM msgs WHERE frm = ? AND c = ?", u, c).toArray().length;
+    if (fresh) this.sql.exec("INSERT INTO msgs (frm, too, c, ts, k, b, m, h, x) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", u, to, c, Date.now(), k, b, m, thumb, x);
     const msg = toMsg(this.sql.exec("SELECT * FROM msgs WHERE frm = ? AND c = ?", u, c).one());
 
     const bare = msg.h ? { ...msg, h: undefined } : msg; // without the photo preview, for Ultra saver
-    if (!fresh) return ws.send(JSON.stringify({ a: "m", m: ws.deserializeAttachment()?.q ? bare : msg })); // resend: ack again
-    this.sendTo([u, to], { a: "m", m: msg }, { a: "m", m: bare });
+    // The sending phone already has the message: it gets just the id and time (older apps: the whole message).
+    const att = ws.deserializeAttachment() || {};
+    ws.send(JSON.stringify(att.v >= 2 ? { a: "a", c, i: msg.i, t: msg.t } : { a: "m", m: att.q ? bare : msg }));
+    if (!fresh) return; // a resend after a dropout: confirmed again, nothing else to do
+    this.sendTo([u, to], { a: "m", m: msg }, { a: "m", m: bare }, ws);
     if (!this.online(to)) await this.notify(to, u, msg);
   }
 

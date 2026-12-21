@@ -125,10 +125,27 @@ npx wrangler secret put VAPID_JWK    # paste that line
 
 ## Changing the app
 
-- `public/`: the app (HTML, JS, service worker). After editing, bump `VERSION` in `public/sw.js`
-  so phones download the update, then run `npm run deploy`.
-  Deploying (and `npm run dev`) first shrinks `public/` into `dist/` (no comments or spaces), which is
-  what phones download. Each update costs every phone about 26 KB once, so batch changes before deploying.
-- `src/worker.js`: the server: accounts, messages, media and push.
+```
+src/client/     the app (bundled into one file by the build)
+  main.js       start-up, back button, app lifecycle, updates
+  config.js     version, media quality, timings, motion (everything tunable)
+  net.js        data meter, API, resumable uploads/downloads, the live connection
+  sync.js       incoming messages, friends, requests, read receipts, the send queue
+  chat.js       a chat: Snapchat-style view, keyboard handling, bubbles, "Seen"
+  list.js       the chat list   ·  login.js  log in / sign up
+  media.js      photos & videos in chats, viewer, saving  ·  photo.js / video.js  making them small
+  camera.js     the in-app camera  ·  settings.js  Settings & notifications  ·  friends.js  add a friend
+  motion.js     screen slides  ·  keyboard.js  the on-screen keyboard  ·  store.js  what's kept on the phone
+  style.css     all styles (inlined into the page)  ·  index.html  the page  ·  sw.js  offline cache & push
+src/server/     the server (Cloudflare Worker + one Durable Object): worker.js, webpush.js
+public/         icons, manifest, security headers (copied as they are)
+scripts/        build.mjs (→ dist/), vapid.mjs, icons.mjs
+```
+
 - `npm run dev` runs everything locally at http://localhost:8787 (put `VAPID_JWK=...` in a `.dev.vars`
-  file if you want to try notifications).
+  file to try notifications). Both `dev` and `deploy` build `dist/` first.
+- **Versions**: the version lives only in `package.json` (semver). Settings shows it. Every build also gets
+  a build id (a hash of the app), so phones update by themselves on their next open whenever anything
+  changed; no numbers to bump by hand. For a release: update `package.json` and `CHANGELOG.md`, deploy,
+  then tag it (`git tag v1.1.0`).
+- Each update costs every phone about 26 KB once, so batch changes before deploying.

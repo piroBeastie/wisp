@@ -1,23 +1,39 @@
-// Builds ./dist from ./public: the same app, minus comments and spaces, so phones download less.
-// Runs by itself before `wrangler dev` and `wrangler deploy` (see "build" in wrangler.jsonc).
-import { transform } from "esbuild";
+// Builds ./dist (what phones download) from src/client + public:
+//   app.js      all client modules bundled into one small file
+//   index.html  the page, with the styles inlined (one request)
+//   sw.js       the service worker, with its cache name set
+//   + public/   icons, manifest, security headers (copied as they are)
+// The version comes from package.json; the build id is a hash of the output, so any change gives phones a new
+// cache name and they update on their next open. Runs by itself before `wrangler dev` and `wrangler deploy`.
+import { build, transform } from "esbuild";
 import { cp, readFile, writeFile, rm } from "node:fs/promises";
+import { createHash } from "node:crypto";
 
-const src = new URL("../public/", import.meta.url), out = new URL("../dist/", import.meta.url);
-await rm(out, { recursive: true, force: true });
-await cp(src, out, { recursive: true });
+const root = new URL("../", import.meta.url), at = (p) => new URL(p, root);
+const { version } = JSON.parse(await readFile(at("package.json"), "utf8"));
+const min = { minify: true, target: "es2020", legalComments: "none" };
 
-const js = async (name) => {
-  const code = await readFile(new URL(name, src), "utf8");
-  await writeFile(new URL(name, out), (await transform(code, { minify: true, target: "es2020", legalComments: "none" })).code);
-};
-await js("app.js");
-await js("sw.js");
+await rm(at("dist/"), { recursive: true, force: true });
+await cp(at("public/"), at("dist/"), { recursive: true });
 
-// index.html: shrink the inline CSS, drop comments and indentation.
-let html = await readFile(new URL("index.html", src), "utf8");
-const styles = [...html.matchAll(/<style>([\s\S]*?)<\/style>/g)];
-for (const m of styles) html = html.replace(m[0], `<style>${(await transform(m[1], { loader: "css", minify: true })).code.trim()}</style>`);
-html = html.replace(/<!--[\s\S]*?-->/g, "").replace(/\n\s+/g, "\n");
-await writeFile(new URL("index.html", out), html);
-console.log("built dist/");
+const ID = "__WISP_BUILD__";
+const bundle = await build({
+  entryPoints: [at("src/client/main.js").pathname.replace(/^\/(\w:)/, "$1")],
+  bundle: true,
+  format: "esm",
+  write: false,
+  ...min,
+  define: { __VERSION__: JSON.stringify(version), __BUILD__: JSON.stringify(ID) },
+});
+let app = bundle.outputFiles[0].text;
+const css = (await transform(await readFile(at("src/client/style.css"), "utf8"), { loader: "css", minify: true })).code.trim();
+const page = (await readFile(at("src/client/index.html"), "utf8")).replace("/* STYLE */", css).replace(/\n\s+/g, "\n");
+
+const id = createHash("sha256").update(app).update(page).digest("hex").slice(0, 8);
+app = app.replaceAll(ID, id);
+const sw = (await transform(await readFile(at("src/client/sw.js"), "utf8"), min)).code.replace("__CACHE__", `wisp-${version}-${id}`);
+
+await writeFile(at("dist/app.js"), app);
+await writeFile(at("dist/index.html"), page);
+await writeFile(at("dist/sw.js"), sw);
+console.log(`built dist/ · Wisp ${version} (${id})`);
