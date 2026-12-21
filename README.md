@@ -28,6 +28,8 @@ connection or Data Saver is on. The app's data meter uses the measured costs abo
 Example day: 2 hours of chatting with 300 texts, 30 photos and 5 one-minute videos (sent plus received)
 uses about **10–17 MB**, mostly the videos. Everything except photos and videos is under 0.5 MB.
 
+**Ultra saver** (Settings): turns off online status, last seen and the blurry photo previews. The server then stops sending them to that phone, about 80% less background chat data (measured: 0.4 KB instead of 2.3 KB for a friend opening the app 5 times and sending 3 photos). Everything that costs data for looks is already near zero: styling and icons are about 13 KB once per install, with system fonts and no images.
+
 ## Very weak signal (2G, dropouts)
 
 Tested through a simulated link of 50 kbps down / 25 kbps up with 0.8 s round trips:
