@@ -36,6 +36,7 @@ input,textarea{font:inherit;color:inherit;letter-spacing:inherit}
 ::selection{background:var(--signal);color:var(--on-signal)}
 #app{height:100vh;height:var(--vh,100dvh);max-width:680px;margin:0 auto;position:relative;overflow:hidden}
 .screen{position:absolute;inset:0;display:flex;flex-direction:column;background:var(--bg)}
+.screen{will-change:transform,opacity}
 .leaving{pointer-events:none}
 @keyframes rise{from{opacity:0;transform:translateY(10px)}}
 .rise{animation:rise .5s var(--ease) both;animation-delay:var(--d,0ms)}
