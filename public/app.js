@@ -953,14 +953,30 @@ async function openChat(pid, push = true, anim = "push", kb = false) {
       if (!bar.isConnected) return;
       const top = bar.getBoundingClientRect().top, d = barTop == null ? 0 : barTop - top;
       barTop = top;
-      if (Math.abs(d) > 40 && !calm.matches) // (a few px = the message box growing a line: no glide)
-        for (const el of [bar, list]) el.animate([{ transform: `translateY(${d}px)` }, { transform: "none" }], { duration: 300, easing: "cubic-bezier(.2,.8,.2,1)" });
+      // (a few px = the message box growing a line: no glide). Keyboard opening: only the bar moves, the
+      // messages and dates stay still. Closing: everything glides back down together.
+      if (Math.abs(d) > 40 && !calm.matches)
+        for (const el of d > 0 ? [bar] : [bar, list]) el.animate([{ transform: `translateY(${d}px)` }, { transform: "none" }], { duration: 300, easing: "cubic-bezier(.2,.8,.2,1)" });
     }).observe(list);
   renderAll(list, ms, SHOW);
   screen(anim,
     nav,
     list,
     bar);
+  // Snapchat-style: the chat opens already laid out for the keyboard (its height is remembered from the
+  // last time), so when the keyboard arrives during the slide, nothing moves. Android only.
+  const scr = bar.parentElement, vh = () => window.visualViewport?.height || window.innerHeight;
+  const kbH = kb && !IOS ? LS.get("kbH", 0) : 0;
+  let padded = false;
+  const unpad = () => padded && ((padded = false), (scr.style.paddingBottom = ""));
+  if (kbH > 150 && vh() > fullH - 60) (scr.style.paddingBottom = kbH + "px"), (padded = true);
+  const onKb = () => {
+    if (!bar.isConnected) return removeEventListener("resize", onKb);
+    const open = fullH - vh();
+    if (open > 150) LS.set("kbH", Math.round(open)), unpad(); // the keyboard is here: it takes the space over
+  };
+  addEventListener("resize", onKb);
+  setTimeout(unpad, 1500); // no keyboard came (e.g. a hardware keyboard): give the space back
   list.scrollTop = list.scrollHeight;
   late.splice(0).forEach(renderMsg);
   if (kb) ta.focus({ preventScroll: true }); // keyboard up straight away, like Snapchat
