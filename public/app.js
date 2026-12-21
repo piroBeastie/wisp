@@ -1973,19 +1973,30 @@ function typingMode(box, inputs) {
   }
   // Elastic ends: when everything fits on screen, dragging stretches the page with growing resistance and
   // it springs back on release. (When it doesn't fit, it scrolls normally and Android stretches the ends.)
-  let y0 = null;
+  // Only a real drag counts: a finger always wobbles a few px when tapping a field, and reacting to that
+  // nudged the whole page on every tap, right as the form started to glide (the jitter on phones).
+  const SLOP = 12;
+  let y0 = null, live = false;
   box.addEventListener("touchstart", (e) => {
-    y0 = box.scrollHeight > box.clientHeight + 1 || e.touches.length > 1 ? null : e.touches[0].clientY;
-    if (y0 !== null) lin.classList.remove("spring");
+    live = false;
+    y0 = box.scrollHeight > box.clientHeight + 1 || e.touches.length > 1 || box.classList.contains("moving") ? null : e.touches[0].clientY;
   }, { passive: true });
   box.addEventListener("touchmove", (e) => {
     if (y0 === null) return;
-    const d = e.touches[0].clientY - y0, H = box.clientHeight;
+    let d = e.touches[0].clientY - y0;
+    if (!live) {
+      if (Math.abs(d) < SLOP) return; // still a tap
+      live = true;
+      lin.classList.remove("spring");
+    }
+    d -= Math.sign(d) * SLOP; // start stretching from where the drag began (no jump)
+    const H = box.clientHeight;
     lin.style.setProperty("--pull", Math.sign(d) * (1 - 1 / ((Math.abs(d) * 0.55) / H + 1)) * H * 0.8 + "px");
   }, { passive: true });
   const release = () => {
-    if (y0 === null) return;
     y0 = null;
+    if (!live) return; // a tap: nothing moved, nothing to spring back
+    live = false;
     lin.classList.add("spring");
     lin.style.setProperty("--pull", "0px");
   };
