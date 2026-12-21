@@ -1,0 +1,18 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "wisp",
+  "main": "src/worker.js",
+  "compatibility_date": "2025-10-01",
+  // The app itself (HTML/JS/icons), shrunk from ./public into ./dist. Cached on the phone after the first visit.
+  "assets": { "directory": "./dist", "binding": "ASSETS" },
+  "build": { "command": "node scripts/build.mjs", "watch_dir": "public" },
+  // One Durable Object holds everything: users, messages, photos, videos.
+  "durable_objects": {
+    "bindings": [{ "name": "HUB", "class_name": "Hub" }]
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Hub"] }],
+  "observability": { "enabled": true }
+  // Secrets (set with `npx wrangler secret put NAME`):
+
+  //   VAPID_JWK   – push key for Android notifications (`npm run vapid`)
+}

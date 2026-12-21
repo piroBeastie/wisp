@@ -1,0 +1,10 @@
+node_modules/
+.wrangler/
+dist/
+# Local secrets (VAPID private key)
+.dev.vars
+.env*
+# Claude Code files
+.claude/
+CLAUDE.md
+CLAUDE.local.md
