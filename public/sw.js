@@ -1,6 +1,6 @@
 // Service worker: keeps the app itself on the phone (no re-downloads) and shows Android notifications.
 // Bump VERSION whenever you change files in /public, so phones pick up the new app.
-const VERSION = "wisp-49";
+const VERSION = "wisp-50";
 const SHELL = ["/", "/app.js", "/manifest.webmanifest", "/icon.svg", "/icon-192.png"];
 
 self.addEventListener("install", (e) => {

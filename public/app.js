@@ -1021,12 +1021,23 @@ async function openChat(pid, push = true, anim = "push", kb = false) {
     new ResizeObserver(() => {
       if (pinned) list._fit?.(), (list.scrollTop = list.scrollHeight);
       if (!bar.isConnected) return;
-      const top = bar.getBoundingClientRect().top, d = barTop == null ? 0 : barTop - top;
+      // Where the bar sits in the layout (offsetTop ignores any glide in progress).
+      const top = bar.offsetTop, d = barTop == null ? 0 : barTop - top;
       barTop = top;
+      if (!d || calm.matches) return;
+      const gliding = (el) => el.getAnimations().some((x) => x.id === "kb");
       // (a few px = the message box growing a line: no glide). Keyboard opening: only the bar moves, the
       // messages and dates stay still. Closing: everything glides back down together.
-      if (Math.abs(d) > 40 && !calm.matches)
-        for (const el of d > 0 ? [bar] : [bar, list]) el.animate([{ transform: `translateY(${d}px)` }, { transform: "none" }], { duration: 300, easing: "cubic-bezier(.2,.8,.2,1)" });
+      if (Math.abs(d) <= 40 && !gliding(bar)) return;
+      for (const el of d > 0 && !gliding(list) ? [bar] : [bar, list]) {
+        // The keyboard often moves in a few quick steps: carry on from where things are on screen right
+        // now, so the steps blend into one smooth movement instead of jerking back each time.
+        const run = el.getAnimations().filter((x) => x.id === "kb");
+        const now = run.length ? new DOMMatrix(getComputedStyle(el).transform).m42 : 0;
+        run.forEach((x) => x.cancel());
+        if (Math.abs(d + now) < 1) continue;
+        el.animate([{ transform: `translateY(${d + now}px)` }, { transform: "none" }], { duration: 300, easing: "cubic-bezier(.2,.8,.2,1)" }).id = "kb";
+      }
     }).observe(list);
   // Snapchat-style: open on what's new only: their messages I haven't read, and mine they haven't read
   // (plus anything still sending). Everything else appears when you slide up.
