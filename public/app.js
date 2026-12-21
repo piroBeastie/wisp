@@ -995,6 +995,22 @@ async function openChat(pid, push = true, anim = "push", kb = false) {
   list.onscroll = () => nav.classList.toggle("solid", list.scrollTop > 8);
   let pinned = true; // at the newest message?
   list.addEventListener("scroll", () => (pinned = list.scrollHeight - list.scrollTop - list.clientHeight < 60), { passive: true });
+  // Older messages: slide up past the top to see them (or pull down when there's nothing to scroll yet).
+  let lastTop = 0, busy = false, ty = null;
+  const more = () => {
+    if (busy || !list._more) return;
+    busy = true;
+    list._more();
+    setTimeout(() => (busy = false), 250);
+  };
+  list.addEventListener("scroll", () => {
+    const t = list.scrollTop;
+    if (t < lastTop && t < 80) more(); // only when you scroll up, never when the chat scrolls itself down
+    lastTop = t;
+  }, { passive: true });
+  list.addEventListener("touchstart", (e) => (ty = list.scrollTop <= 0 ? e.touches[0].clientY : null), { passive: true });
+  list.addEventListener("touchmove", (e) => ty != null && e.touches[0].clientY - ty > 40 && ((ty = null), more()), { passive: true });
+  list.addEventListener("wheel", (e) => e.deltaY < 0 && list.scrollTop <= 0 && more(), { passive: true });
   // The keyboard opening or closing changes the page height in one step. Glide the message bar and the
   // messages to their new place instead, so they ride up (and down) with the keyboard, like Snapchat.
   let barTop = null;
@@ -1010,7 +1026,7 @@ async function openChat(pid, push = true, anim = "push", kb = false) {
         for (const el of d > 0 ? [bar] : [bar, list]) el.animate([{ transform: `translateY(${d}px)` }, { transform: "none" }], { duration: 300, easing: "cubic-bezier(.2,.8,.2,1)" });
     }).observe(list);
   // Snapchat-style: open on what's new only: their messages I haven't read, and mine they haven't read
-  // (plus anything still sending). Everything else is one tap away ("Earlier messages").
+  // (plus anything still sending). Everything else appears when you slide up.
   const theirs = ms.filter((m) => m.f === pid);
   const readTheirs = S.seen[pid] ?? (unreadN ? theirs[theirs.length - unreadN - 1]?.i || 0 : theirLast(ms, pid));
   const readMine = S.seenBy[pid] ?? Infinity; // not known yet: treat as read
@@ -1057,22 +1073,21 @@ function chatEmpty() {
     h("p", { class: "mono" }, "Text ≈ 0.3 KB · Photo ≈ 40 KB"));
 }
 
-// all = the whole chat, when only the new part is shown (Snapchat-style): it sits behind "Earlier messages".
+// all = the whole chat, when only the new part is shown (Snapchat-style). No buttons: older messages
+// appear when you slide up past the top (list._more, used by openChat).
 function renderAll(list, ms, n, all) {
   const fromEnd = list.scrollHeight - list.scrollTop;
   list.replaceChildren();
   const hidden = all && all.length > ms.length;
-  const more = () => h("button", { class: "earlier", onclick: () => renderAll(list, all, SHOW) }, "Earlier messages");
-  if (!ms.length) return list.append(hidden ? more() : chatEmpty());
-  if (ms.length > n) list.append(h("button", { class: "earlier", onclick: () => renderAll(list, ms, n + SHOW, all) }, "Show earlier"));
-  else if (hidden) list.append(more());
+  list._more = ms.length > n ? () => renderAll(list, ms, n + SHOW, all) : hidden ? () => renderAll(list, all, SHOW) : null;
+  if (!ms.length) return hidden ? undefined : list.append(chatEmpty());
   let day = "";
   for (const m of ms.slice(-n)) {
     if (dayKey(m.t) !== day) list.append(dayEl(m.t)), (day = dayKey(m.t));
     list.append(bubble(m));
   }
   regroup(list);
-  list.scrollTop = list.scrollHeight - fromEnd; // "Show earlier" keeps your place
+  list.scrollTop = list.scrollHeight - fromEnd; // loading older messages keeps your place
 }
 
 const dayEl = (t) => h("div", { class: "day mono", "data-day": dayKey(t) }, h("span", {}, dayLabel(t)));

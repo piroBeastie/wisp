@@ -105,7 +105,7 @@ npx wrangler secret put VAPID_JWK    # paste that line
      iPhone can delete website data that hasn't been used for a while, but not Home Screen apps.
 2. Open the installed app and tap *Create an account*. Pick a username and password.
 3. Tap the add-friend icon (top right) and type your friend's username. They get a request at the top of their chats; once they tap Accept, you can talk. (If you both add each other, you're friends straight away.)
-   Chats open Snapchat-style: only what is new (their messages you have not read, and yours they have not read yet). Everything else is one tap away under **Earlier messages**, and your messages show **Seen** once read (about 0.1 KB per chat you open).
+   Chats open Snapchat-style: only what is new (their messages you have not read, and yours they have not read yet). Slide up to see earlier messages, and your messages show **Seen** once read (about 0.1 KB per chat you open).
 4. Tap the camera button next to a friend: the camera opens right in the app (allow it the first time).
    Tap for a photo, hold for a video (up to 60 s), or use the bottom-left button for your gallery.
 5. **Android:** tap *Turn on* when it asks about notifications (or use Settings → New message alerts).
