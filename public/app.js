@@ -1005,7 +1005,7 @@ async function openChat(pid, push = true, anim = "push", kb = false) {
   };
   list.addEventListener("scroll", () => {
     const t = list.scrollTop;
-    if (t < lastTop && t < 500) more(); // only when you scroll up (never when the chat scrolls itself down), a little before the top
+    if (t < lastTop && t < 2500) more(); // only when you scroll up, and far ahead of the top (nothing pops in)
     lastTop = t;
   }, { passive: true });
   list.addEventListener("touchstart", (e) => (ty = list.scrollTop <= 0 ? e.touches[0].clientY : null), { passive: true });
@@ -1016,7 +1016,7 @@ async function openChat(pid, push = true, anim = "push", kb = false) {
   let barTop = null;
   if (window.ResizeObserver)
     new ResizeObserver(() => {
-      if (pinned) list.scrollTop = list.scrollHeight;
+      if (pinned) list._fit?.(), (list.scrollTop = list.scrollHeight);
       if (!bar.isConnected) return;
       const top = bar.getBoundingClientRect().top, d = barTop == null ? 0 : barTop - top;
       barTop = top;
@@ -1051,6 +1051,7 @@ async function openChat(pid, push = true, anim = "push", kb = false) {
   };
   addEventListener("resize", onKb);
   setTimeout(unpad, 1500); // no keyboard came (e.g. a hardware keyboard): give the space back
+  list._fit?.(); // what's read sits just above the screen
   list.scrollTop = list.scrollHeight;
   late.splice(0).forEach(renderMsg);
   if (kb) ta.focus({ preventScroll: true }); // keyboard up straight away, like Snapchat
@@ -1073,32 +1074,40 @@ function chatEmpty() {
     h("p", { class: "mono" }, "Text ≈ 0.3 KB · Photo ≈ 40 KB"));
 }
 
-// Shows the newest part of a chat: from the first new message when `all` is given (Snapchat-style),
-// otherwise the last n. Older messages come in a few at a time as you slide up (list._more, see openChat):
-// no buttons, and the screen never jumps.
-const BATCH = 12;
+// Draws a chat. With `all` (Snapchat-style) the screen shows only what's new (ms); everything already read
+// is drawn just above the top edge, so scrolling up simply brings it into view, one message after another.
+// Very long chats: older messages are added far ahead of where you are (list._more), so nothing ever pops in.
+const AHEAD = 150, BATCH = 100;
 function renderAll(list, ms, n, all) {
   const src = all || ms;
   list.replaceChildren();
-  let start = all ? (ms.length ? src.indexOf(ms[0]) : src.length) : Math.max(0, src.length - n);
-  list._more = null;
+  list._more = list._fit = null;
   if (!src.length) return list.append(chatEmpty());
-  let day = "";
-  for (const m of src.slice(start)) {
-    if (dayKey(m.t) !== day) list.append(dayEl(m.t)), (day = dayKey(m.t));
-    list.append(bubble(m));
-  }
+  const newFrom = all ? (ms.length ? src.indexOf(ms[0]) : src.length) : Math.max(0, src.length - n);
+  let start = Math.max(0, newFrom - AHEAD);
+  const add = (from, to, into) => {
+    let d = "";
+    for (const m of src.slice(from, to)) {
+      if (dayKey(m.t) !== d) into.append(dayEl(m.t)), (d = dayKey(m.t));
+      into.append(bubble(m));
+    }
+    return d;
+  };
+  add(start, newFrom, list);
+  // Empty space between what's read and what's new, sized so the read part sits just above the screen.
+  const gap = h("div", { class: "seen-gap", "aria-hidden": "true" });
+  if (all && newFrom > 0) list.append(gap);
+  add(newFrom, src.length, list);
   regroup(list);
-  list.scrollTop = list.scrollHeight;
+  list._fit = () => {
+    if (!gap.isConnected) return;
+    const top = gap.getBoundingClientRect().top - list.getBoundingClientRect().top + list.scrollTop;
+    const below = list.scrollHeight - gap.offsetHeight - top;
+    gap.style.height = Math.max(0, list.clientHeight - below) + "px";
+  };
   const older = () => {
     const from = Math.max(0, start - BATCH), fromEnd = list.scrollHeight - list.scrollTop;
-    const frag = document.createDocumentFragment();
-    let d = "";
-    for (const m of src.slice(from, start)) {
-      if (dayKey(m.t) !== d) frag.append(dayEl(m.t)), (d = dayKey(m.t));
-      frag.append(bubble(m));
-      frag.lastChild.classList.add("older");
-    }
+    const frag = document.createDocumentFragment(), d = add(from, start, frag);
     const first = list.firstElementChild; // same day continues: one label for it, at the top
     if (first?.classList.contains("day") && first.dataset.day === d) first.remove();
     list.prepend(frag);
